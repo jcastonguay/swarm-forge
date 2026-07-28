@@ -245,7 +245,6 @@
     (fs/create-dirs (fs/path root ".swarmforge/daemon"))
     (write-file (fs/path root ".swarmforge/roles.tsv")
                 (str "coder\tmaster\t" root "\tsession\tCoder\tcodex\ttask\n"))
-    (write-file (fs/path root ".swarmforge/tmux-socket") "/tmp/fake.sock\n")
     (run {:dir root :ok? false}
          "sh" "-c"
          (str "bb " (script "handoffd.bb") " " root " >/dev/null 2>&1 &"))

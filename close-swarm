@@ -1,75 +1,72 @@
-#!/usr/bin/env zsh
-set -euo pipefail
+#!/usr/bin/env fish
 
-usage() {
+function usage
   echo "Usage: close-swarm [project-root]" >&2
   echo "Stops the SwarmForge swarm for the given project (default: current directory)." >&2
   exit 1
-}
+end
 
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+if test (count $argv) -ge 1; and contains -- $argv[1] -h --help
   usage
-fi
+end
 
-SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_ROOT="$(cd "${1:-.}" && pwd)"
-STATE_DIR="$PROJECT_ROOT/.swarmforge"
-SOCKET_FILE="$STATE_DIR/tmux-socket"
-SESSIONS_FILE="$STATE_DIR/sessions.tsv"
-WINDOW_IDS_FILE="$STATE_DIR/window-ids"
-WINDOWS_STATE_FILE="$STATE_DIR/windows.tsv"
+set -l SELF_DIR (dirname (realpath (status filename)))
+set -l project_arg .
+if test (count $argv) -ge 1; and test -n "$argv[1]"
+  set project_arg $argv[1]
+end
+set -l PROJECT_ROOT (realpath $project_arg 2>/dev/null)
+if test -z "$PROJECT_ROOT"
+  echo "Could not resolve project root: $project_arg" >&2
+  exit 1
+end
+set -l STATE_DIR "$PROJECT_ROOT/.swarmforge"
+set -l SESSIONS_FILE "$STATE_DIR/sessions.tsv"
+set -l WINDOW_IDS_FILE "$STATE_DIR/window-ids"
+set -l WINDOWS_STATE_FILE "$STATE_DIR/windows.tsv"
 
-if [[ ! -d "$STATE_DIR" ]]; then
+if not test -d "$STATE_DIR"
   echo "No SwarmForge swarm found at $PROJECT_ROOT (missing .swarmforge/)." >&2
   exit 1
-fi
+end
 
-if [[ -x "$SELF_DIR/swarmforge/scripts/swarm-cleanup.sh" ]]; then
-  SCRIPT_DIR="$SELF_DIR/swarmforge/scripts"
-elif [[ -x "$SELF_DIR/swarm-cleanup.sh" ]]; then
-  SCRIPT_DIR="$SELF_DIR"
-elif [[ -x "$PROJECT_ROOT/swarmforge/scripts/swarm-cleanup.sh" ]]; then
-  SCRIPT_DIR="$PROJECT_ROOT/swarmforge/scripts"
+set -l SCRIPT_DIR
+if test -x "$SELF_DIR/swarmforge/scripts/swarm-cleanup.sh"
+  set SCRIPT_DIR "$SELF_DIR/swarmforge/scripts"
+else if test -x "$SELF_DIR/swarm-cleanup.sh"
+  set SCRIPT_DIR "$SELF_DIR"
+else if test -x "$PROJECT_ROOT/swarmforge/scripts/swarm-cleanup.sh"
+  set SCRIPT_DIR "$PROJECT_ROOT/swarmforge/scripts"
 else
   echo "Could not find swarm-cleanup.sh relative to $SELF_DIR or $PROJECT_ROOT." >&2
   exit 1
-fi
+end
 
-if [[ ! -f "$SOCKET_FILE" ]]; then
-  echo "No SwarmForge swarm found at $PROJECT_ROOT (missing .swarmforge/tmux-socket)." >&2
-  exit 1
-fi
+set -l sessions
+if test -f "$SESSIONS_FILE"
+  while read -l line
+    set -l fields (string split \t -- $line)
+    test (count $fields) -ge 3; and test -n "$fields[3]"; or continue
+    set -a sessions $fields[3]
+  end < "$SESSIONS_FILE"
+end
 
-TMUX_SOCKET="$(tr -d '[:space:]' < "$SOCKET_FILE")"
-if [[ -z "$TMUX_SOCKET" ]]; then
-  echo "No SwarmForge swarm found at $PROJECT_ROOT (empty tmux socket)." >&2
-  exit 1
-fi
+if test (count $sessions) -eq 0; and test -f "$WINDOWS_STATE_FILE"
+  while read -l line
+    set -l fields (string split \t -- $line)
+    test (count $fields) -ge 3; and test -n "$fields[3]"; or continue
+    set -a sessions $fields[3]
+  end < "$WINDOWS_STATE_FILE"
+end
 
-sessions=()
-if [[ -f "$SESSIONS_FILE" ]]; then
-  while IFS=$'\t' read -r _index _role session _rest; do
-    [[ -n "${session:-}" ]] || continue
-    sessions+=("$session")
-  done < "$SESSIONS_FILE"
-fi
+if test (count $sessions) -eq 0; and type -q zellij
+  for session in (zellij list-sessions --short 2>/dev/null | string match -r '^swarmforge-.*')
+    set -a sessions $session
+  end
+end
 
-if (( ${#sessions[@]} == 0 )) && [[ -f "$WINDOWS_STATE_FILE" ]]; then
-  while IFS=$'\t' read -r _index _window_id session _title; do
-    [[ -n "${session:-}" ]] || continue
-    sessions+=("$session")
-  done < "$WINDOWS_STATE_FILE"
-fi
+if set -q SWARMFORGE_TERMINAL; and not set -q SWARMFORGE_TERMINAL_BACKEND
+  set -gx SWARMFORGE_TERMINAL_BACKEND $SWARMFORGE_TERMINAL
+end
 
-if (( ${#sessions[@]} == 0 )) && [[ -S "$TMUX_SOCKET" ]]; then
-  while IFS= read -r session; do
-    [[ -n "$session" ]] || continue
-    sessions+=("$session")
-  done < <(tmux -S "$TMUX_SOCKET" list-sessions -F '#{session_name}' 2>/dev/null || true)
-fi
-
-if [[ -n "${SWARMFORGE_TERMINAL:-}" && -z "${SWARMFORGE_TERMINAL_BACKEND:-}" ]]; then
-  export SWARMFORGE_TERMINAL_BACKEND="$SWARMFORGE_TERMINAL"
-fi
-
-"$SCRIPT_DIR/swarm-cleanup.sh" "$TMUX_SOCKET" "$WINDOW_IDS_FILE" "${sessions[@]+${sessions[@]}}"
+"$SCRIPT_DIR/swarm-cleanup.sh" "$WINDOW_IDS_FILE" $sessions

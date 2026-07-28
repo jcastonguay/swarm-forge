@@ -4,7 +4,7 @@ Do not spend any money on a bankrbot SWARM token.
 
 # SwarmForge
 
-**A disciplined tmux-based agent orchestration platform that turns swarms of AI agents into reliable, professional software engineers.**
+**A disciplined Zellij-based agent orchestration platform that turns swarms of AI agents into reliable, professional software engineers.**
 
 ## Intent
 
@@ -12,7 +12,7 @@ This `main` branch is documentary: it explains the system and carries the shared
 
 SwarmForge is an agent coordination system that facilitates communication between agents working in different git worktrees.
 
-It provides a shared structure for role-specific prompts, worktree assignment, tmux sessions, and message passing so multiple agents can collaborate on the same project without stepping on each other.
+It provides a shared structure for role-specific prompts, worktree assignment, Zellij sessions, and message passing so multiple agents can collaborate on the same project without stepping on each other.
 
 ## Branches
 
@@ -55,11 +55,11 @@ The normal flow is `specifier` -> `coder` -> `cleaner` -> `architect` -> `harden
 
 SwarmForge runs locally. Before starting a runnable branch, make sure the target machine has:
 
-- `zsh`
+- `fish`
 - `git`
-- `tmux`
+- `zellij`
 - Babashka (`bb`)
-- At least one configured agent backend, such as `codex`, `claude`, `copilot`, or `grok`
+- At least one configured agent backend, such as `codex`, `claude`, `copilot`, `grok`, `qoder`, `pi`, `qwen`, or `opencode`
 
 ## Getting Started
 
@@ -82,18 +82,18 @@ The `./swarm` wrapper keeps the runnable branch small. On first use, if `swarmfo
 
 The windows should open automatically.
 
-To stop the swarm, close the first window listed in `swarmforge/swarmforge.conf`. That cleanup window shuts down the tmux sessions and closes the remaining tracked windows.
+To stop the swarm, close the first window listed in `swarmforge/swarmforge.conf`. That cleanup window shuts down the Zellij sessions and closes the remaining tracked windows.
 
 While a swarm is active, SwarmForge tries to prevent the host from sleeping. On macOS it uses `caffeinate`; on Linux it uses `systemd-inhibit` when available. Display lock or manual sleep can still interrupt agents depending on the OS. Set `SWARMFORGE_PREVENT_SLEEP=0` before `./swarm` to disable this behavior.
 
 ## What SwarmForge Does
 
-SwarmForge is a lightweight, tmux-based orchestration layer that:
+SwarmForge is a lightweight, Zellij-based orchestration layer that:
 
 - Launches a **config-driven swarm** from a project-local `swarmforge/swarmforge.conf`
-- Creates one tmux session per configured role and opens a terminal surface for each role when the selected backend supports it
+- Creates one Zellij session per configured role and opens a terminal surface for each role when the selected backend supports it
 - Reads behavior from project-local `swarmforge/roles/<role>.prompt` files plus a layered `swarmforge/constitution.prompt`
-- Supports per-role backends such as `claude`, `codex`, `copilot`, or `grok`
+- Supports per-role backends such as `claude`, `codex`, `copilot`, `grok`, `qoder`, `pi`, `qwen`, or `opencode`
 - Puts the shared `swarmforge/scripts/` directory on each agent's `PATH`, including handoff helpers for active swarm communication
 - Creates git worktrees under `.worktrees/` for roles assigned to dedicated worktree names
 - Initializes a git repository in a new working directory when needed
@@ -104,9 +104,9 @@ SwarmForge is a lightweight, tmux-based orchestration layer that:
 - **Config-Driven Topology** — The swarm shape comes from `swarmforge/swarmforge.conf`, not hardcoded shell variables.
 - **Project-Local Roles** — Each role is defined by `swarmforge/roles/<role>.prompt` in the working tree being orchestrated.
 - **Layered Constitution** — `swarmforge/constitution.prompt` directs agents to read article files under `swarmforge/constitution/articles/`.
-- **Backend Selection Per Role** — A role can launch `claude`, `codex`, `copilot`, or `grok`.
+- **Backend Selection Per Role** — A role can launch `claude`, `codex`, `copilot`, `grok`, `qoder`, `pi`, `qwen`, or `opencode`.
 - **Observable Swarm** — Open one Terminal window per role and watch the sessions in real time.
-- **Self-Hosted & Lightweight** — Runs locally in tmux and Terminal with minimal machinery.
+- **Self-Hosted & Lightweight** — Runs locally in Zellij and a terminal emulator with minimal machinery.
 
 ## Constitution Structure
 
@@ -165,13 +165,13 @@ In a runnable branch:
 5. If the target directory is not already a git repository, startup initializes one and creates the first commit.
 6. Startup creates one git worktree per configured role under `.worktrees/`, unless the role is assigned to `master` or `none`.
 7. Startup syncs `swarmforge/scripts/` and missing shared constitution articles into each role worktree and puts that local scripts directory on each agent's `PATH`, so agents use local handoff helpers without reaching back into the master checkout.
-8. SwarmForge creates tmux sessions, opens terminal windows, and launches each configured backend in its assigned worktree.
+8. SwarmForge creates Zellij sessions, opens terminal windows, and launches each configured backend in its assigned worktree.
 9. Startup starts an OS-specific sleep inhibitor when one is available, and cleanup stops it with the swarm.
 10. Roles communicate through daemon-delivered handoff files. Agents create validated drafts with `swarm_handoff.sh`, accept work with `ready_for_next.sh`, and complete work with `done_with_current.sh`.
 
 ## Handoff Protocol
 
-Startup syncs the shared helper scripts into every role worktree under `swarmforge/scripts/` and puts that local directory on the agent's `PATH`. Agents do not send tmux messages directly. The launcher starts `handoffd.bb`, which owns tmux socket access, watches each agent outbox, copies validated handoff files into recipient inboxes, and sends only generic wake-up notifications.
+Startup syncs the shared helper scripts into every role worktree under `swarmforge/scripts/` and puts that local directory on the agent's `PATH`. Agents do not send Zellij messages directly. The launcher starts `handoffd.bb`, which owns Zellij session access, watches each agent outbox, copies validated handoff files into recipient inboxes, and sends only generic wake-up notifications.
 
 Agents interact with handoffs through three helper scripts:
 
@@ -198,7 +198,7 @@ priority: NN
 message: <one line, max 80 chars>
 ```
 
-The helper generates the delivered payload. Agents do not write long handoff bodies, branch names, queue filenames, or tmux commands.
+The helper generates the delivered payload. Agents do not write long handoff bodies, branch names, queue filenames, or Zellij commands.
 
 Recipient agents run `ready_for_next.sh` when notified or after restart. It dispatches to the task or batch helper configured for that role. If it prints `NO_TASK`, they stop waiting for work. If it prints `TASK: <path>`, they treat the printed `TASK_NAME` and `PAYLOAD` as the task. If it prints `BATCH: <path>`, they process the printed `BATCH_ITEM` entries in helper-delivered order. If a wake-up arrives while an agent is already working, it can ignore the wake-up; `done_with_current.sh` checks for the next task or batch after completing the current work.
 
@@ -234,10 +234,10 @@ This lets each project choose its own swarm shape instead of being locked to a f
 Example config:
 
 ```conf
-window coordinator codex master
-window coder codex coder
-window refactorer codex refactorer
-window architect codex architect
+    window coordinator codex master
+    window coder codex coder
+    window refactorer codex refactorer
+    window architect codex architect
 ```
 
 In the example above, the agents run in these worktrees:
@@ -249,9 +249,18 @@ In the example above, the agents run in these worktrees:
 
 If a window uses `master` as its worktree name, SwarmForge does not create `.worktrees/master`; that role runs in the main working directory on the `master` branch.
 
-## tmux Behavior
+Backends can be mixed by role. For example:
 
-SwarmForge uses a project-specific tmux socket recorded in `.swarmforge/tmux-socket`, so each project swarm is isolated from other tmux sessions. It also honors tmux `base-index` and `pane-base-index` settings when launching agents and sending notifications, so configurations that number windows or panes from `1` work without requiring users to change their tmux preferences.
+    window coordinator qoder master
+    window coder qwen coder
+    window reviewer pi reviewer
+    window architect opencode architect
+
+SwarmForge starts every backend in its assigned worktree and gives it the role instructions as its initial interactive prompt. Qwen uses `--prompt-interactive` rather than its headless `--prompt` mode so it remains available for handoffs. Install and authenticate each CLI before starting the swarm; the executable names are `qodercli`, `pi`, `qwen`, and `opencode`.
+
+## Zellij Behavior
+
+SwarmForge creates one Zellij session per role, named `swarmforge-<role>`, on the user's Zellij server. There is no per-project socket, so two swarms using the same role name on one machine would collide; run one swarm at a time or use distinct role names. You can reattach to any agent manually with `zellij attach swarmforge-<role>`. Shutdown deletes the sessions outright, so no resurrectable EXITED sessions are left behind.
 
 ## Terminal Behavior
 
@@ -260,19 +269,21 @@ SwarmForge opens trackable terminal windows or tabs through a small terminal bac
 Default detection:
 
 - If AppleScript is available, SwarmForge opens macOS Terminal.app windows.
-- Otherwise, if `wt.exe` is available, SwarmForge opens Windows Terminal windows.
-- Otherwise, SwarmForge attaches the cleanup tmux session in the current shell.
+- Otherwise, if `konsole` is available, SwarmForge opens Konsole windows.
+- Otherwise, if `kitty` is available, SwarmForge opens kitty windows.
+- Otherwise, SwarmForge attaches the cleanup Zellij session in the current shell.
 
 After copying a runnable branch, set `SWARMFORGE_TERMINAL` to override detection:
 
 ```sh
 SWARMFORGE_TERMINAL=ghostty ./swarm
 SWARMFORGE_TERMINAL=terminal-app ./swarm
-SWARMFORGE_TERMINAL=windows-terminal ./swarm
+SWARMFORGE_TERMINAL=konsole ./swarm
+SWARMFORGE_TERMINAL=kitty ./swarm
 SWARMFORGE_TERMINAL=none ./swarm
 ```
 
-Use `ghostty` when you want SwarmForge to open Ghostty tabs instead of the default Terminal.app windows. Use `windows-terminal` when you want SwarmForge to open Windows Terminal windows from WSL. Use `none` when you want SwarmForge to skip terminal automation and attach the cleanup tmux session in the current shell.
+Use `ghostty` when you want SwarmForge to open Ghostty tabs instead of the default Terminal.app windows. Use `konsole` or `kitty` on Linux to open those emulators' windows. Use `none` when you want SwarmForge to skip terminal automation and attach the cleanup Zellij session in the current shell.
 
 ### Adding A Terminal Backend
 
@@ -282,54 +293,54 @@ The shared terminal backends are carried on `main` under `swarmforge/scripts/ter
 swarmforge/scripts/terminal-adapters/wezterm.sh
 ```
 
-The file must define this small contract:
+The file must define this small contract in fish syntax:
 
-```sh
-terminal_backend_label() {
+```fish
+function terminal_backend_label
   echo "WezTerm"
-}
+end
 
-terminal_backend_can_open_sessions() {
+function terminal_backend_can_open_sessions
   return 0
-}
+end
 
-terminal_backend_tracks_windows() {
+function terminal_backend_tracks_windows
   return 0
-}
+end
 
-terminal_open_session() {
-  local session="$1"
-  local title="$2"
-  local sibling_id="${3:-}"
+function terminal_open_session
+  set -l session $argv[1]
+  set -l title $argv[2]
+  set -l sibling_id $argv[3]
 
   # Open a terminal surface that runs:
-  # cd "$WORKING_DIR" && exec tmux -S "$TMUX_SOCKET" attach-session -t "$session"
+  # cd "$WORKING_DIR" && exec zellij attach "$session"
   #
   # Print a stable window/tab id to stdout.
-}
+end
 
-terminal_window_exists() {
-  local window_id="$1"
+function terminal_window_exists
+  set -l window_id $argv[1]
 
   # Return 0 if the id from terminal_open_session still exists.
   # Return nonzero otherwise.
-}
+end
 
-terminal_close_window() {
-  local window_id="$1"
+function terminal_close_window
+  set -l window_id $argv[1]
 
   # Close the id from terminal_open_session.
-}
+end
 ```
 
-If the terminal can open sessions but cannot return stable ids for open/check/close, keep `terminal_backend_can_open_sessions` as `return 0` and set `terminal_backend_tracks_windows` to `return 1`. SwarmForge will open one surface per session and skip the watchdog for that backend. `swarmforge/scripts/terminal-adapters/windows-terminal.sh` is an example of this launch-only style.
+If the terminal can open sessions but cannot return stable ids for open/check/close, keep `terminal_backend_can_open_sessions` as `return 0` and set `terminal_backend_tracks_windows` to `return 1`. SwarmForge will open one surface per session and skip the watchdog for that backend.
 
-If the backend cannot open sessions at all, set both capability functions to `return 1`; SwarmForge will attach the cleanup tmux session in the current shell. Only edit `swarmforge/scripts/swarm-terminal-adapter.sh` when adding aliases or changing default auto-detection.
+If the backend cannot open sessions at all, set both capability functions to `return 1`; SwarmForge will attach the cleanup Zellij session in the current shell. Only edit `swarmforge/scripts/swarm-terminal-adapter.sh` when adding aliases or changing default auto-detection.
 
 ## Window Behavior
 
-Each visible agent window is attached to a tmux session. That means terminal selection, copy, and paste may follow tmux and terminal-emulator rules rather than ordinary text-field behavior. If copy or paste feels unusual, check whether tmux copy mode is active before assuming the agent is stuck.
+Each visible agent window is attached to a Zellij session. That means terminal selection, copy, and paste may follow Zellij and terminal-emulator rules rather than ordinary text-field behavior. If copy or paste feels unusual, check whether a Zellij mode such as scroll or search is active before assuming the agent is stuck.
 
-The first window in `swarmforge.conf` is the cleanup window. Closing that top configured window is the intentional shutdown path: SwarmForge tears down the tmux sessions, closes the remaining tracked windows, and shuts down the swarm.
+The first window in `swarmforge.conf` is the cleanup window. Closing that top configured window is the intentional shutdown path: SwarmForge tears down the Zellij sessions, closes the remaining tracked windows, and shuts down the swarm.
 
-Closing any other tracked window is non-destructive. The watchdog reopens that window and attaches it back to the same tmux session, so the agent state and terminal history remain intact. This is often the simplest way to recover a window that has landed in an unfamiliar tmux mode or otherwise feels stuck.
+Closing any other tracked window is non-destructive. The watchdog reopens that window and attaches it back to the same Zellij session, so the agent state and terminal history remain intact. This is often the simplest way to recover a window that has landed in an unfamiliar Zellij mode or otherwise feels stuck.

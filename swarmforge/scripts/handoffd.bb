@@ -21,7 +21,6 @@
 (def state-dir (fs/path project-root ".swarmforge"))
 (def daemon-dir (fs/path state-dir "daemon"))
 (def roles-file (fs/path state-dir "roles.tsv"))
-(def socket-file (fs/path state-dir "tmux-socket"))
 (def pid-file (fs/path daemon-dir "handoffd.pid"))
 (def stop-file (fs/path daemon-dir "stop"))
 (def log-file (fs/path daemon-dir "handoffd.log"))
@@ -91,18 +90,14 @@
   (fs/path (:worktree-path role-info)
            ".swarmforge" "handoffs" "inbox" "new" filename))
 
-(defn notify! [socket session]
-  (let [send-text (sh "tmux" "-S" socket "send-keys" "-t" session "-l" wake-message)
+(defn notify! [session]
+  (let [send-text (sh "zellij" "--session" session "action" "write-chars" wake-message)
         _ (Thread/sleep 150)
-        send-carriage-return (sh "tmux" "-S" socket "send-keys" "-t" session "C-m")
-        _ (Thread/sleep 50)
-        send-line-feed (sh "tmux" "-S" socket "send-keys" "-t" session "C-j")]
+        send-enter (sh "zellij" "--session" session "action" "send-keys" "Enter")]
     (when-not (zero? (:exit send-text))
-      (throw (ex-info "tmux send text failed" send-text)))
-    (when-not (zero? (:exit send-carriage-return))
-      (throw (ex-info "tmux send carriage return failed" send-carriage-return)))
-    (when-not (zero? (:exit send-line-feed))
-      (throw (ex-info "tmux send line feed failed" send-line-feed)))))
+      (throw (ex-info "zellij send text failed" send-text)))
+    (when-not (zero? (:exit send-enter))
+      (throw (ex-info "zellij send Enter failed" send-enter)))))
 
 (defn move-with-collision [source target-dir]
   (fs/create-dirs target-dir)
@@ -120,7 +115,7 @@
     (spit (str path ".error") (str reason "\n"))
     (move-with-collision path failed-dir)))
 
-(defn deliver! [roles socket sender-role path]
+(defn deliver! [roles sender-role path]
   (let [filename (fs/file-name path)
         message (parse-message path)
         headers (:headers message)
@@ -137,7 +132,7 @@
               (fs/create-dirs (fs/parent target))
               (when-not (fs/exists? target)
                 (spit (str target) (render-message (:headers delivered) (:body delivered))))
-              (notify! socket (:session role-info)))))
+              (notify! (:session role-info)))))
         (move-with-collision path
                              (fs/path (get-in roles [sender-role :worktree-path])
                                       ".swarmforge" "handoffs" "sent"))
@@ -163,13 +158,12 @@
 
 (defn poll-once! []
   (when-not (should-stop?)
-    (let [roles (load-roles)
-          socket (str/trim (slurp (str socket-file)))]
+    (let [roles (load-roles)]
       (doseq [[role role-info] roles
               path (or (outbox-files role-info) [])
               :while (not (should-stop?))]
         (try
-          (deliver! roles socket role path)
+          (deliver! roles role path)
           (catch Exception e
             (log! "error" (str path) (.getMessage e))
             (try

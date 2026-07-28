@@ -1,25 +1,25 @@
-#!/usr/bin/env zsh
+#!/usr/bin/env fish
 
-terminal_backend_label() {
+function terminal_backend_label
   echo "current shell"
-}
+end
 
-terminal_backend_can_open_sessions() {
+function terminal_backend_can_open_sessions
   return 1
-}
+end
 
-terminal_backend_tracks_windows() {
+function terminal_backend_tracks_windows
   return 1
-}
+end
 
-terminal_window_exists() {
+function terminal_window_exists
   return 1
-}
+end
 
-terminal_open_session() {
+function terminal_open_session
   return 1
-}
+end
 
-terminal_close_window() {
+function terminal_close_window
   return 0
-}
+end

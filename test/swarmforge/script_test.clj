@@ -15,6 +15,7 @@
   [{:keys [dir env ok?]} & args]
   (let [result (apply sh/sh (concat args [:dir (str dir)
                                           :env (merge {"PATH" (System/getenv "PATH")
+                                                       "HOME" (System/getenv "HOME")
                                                        "GIT_CONFIG_NOSYSTEM" "1"}
                                                       env)]))]
     (when (and (not (false? ok?)) (not= 0 (:exit result)))
@@ -107,22 +108,7 @@
         (is (str/includes? (:out result) "cleaner batch"))
         (is (str/includes? (:out result) "swarmforge-coder"))
         (is (str/includes? (:out result) "swarmforge-cleaner"))
-        (is (fs/exists? (fs/path root ".swarmforge/tmux-socket"))))
-      (finally
-        (fs/delete-tree root)))))
-
-(deftest swarmforge-uses-portable-tmux-socket-dir
-  (let [root (tmp-dir)]
-    (try
-      (write-file (fs/path root "swarmforge/constitution.prompt")
-                  "Read articles.\n")
-      (write-file (fs/path root "swarmforge/swarmforge.conf")
-                  "window coder codex master\n")
-      (write-file (fs/path root "swarmforge/roles/coder.prompt") "coder\n")
-      (run {:dir root} (script "swarmforge.bb") "--test-parse" (str root))
-      (let [socket-path (str/trim (slurp (str (fs/path root ".swarmforge/tmux-socket"))))]
-        (is (str/starts-with? socket-path "/tmp/swarmforge-"))
-        (is (not (str/starts-with? socket-path "/private/tmp/"))))
+        (is (fs/exists? (fs/path root ".swarmforge/sessions.tsv"))))
       (finally
         (fs/delete-tree root)))))
 
@@ -145,13 +131,13 @@
   (let [root (tmp-dir)]
     (try
       (write-file (fs/path root "swarmforge/scripts/swarm-terminal-adapter.sh")
-                  (str "load_terminal_backend() {\n"
-                       "  source \"$SCRIPT_DIR/terminal-adapters/$1.sh\"\n"
-                       "}\n"))
+                  (str "function load_terminal_backend\n"
+                       "  source \"$SCRIPT_DIR/terminal-adapters/$argv[1].sh\"\n"
+                       "end\n"))
       (write-file (fs/path root "swarmforge/scripts/terminal-adapters/probe.sh")
-                  (str "terminal_open_session() {\n"
-                       "  printf '%s\\n' \"$WORKING_DIR|$TMUX_SOCKET|$1|$2|$3\"\n"
-                       "}\n"))
+                  (str "function terminal_open_session\n"
+                       "  printf '%s\\n' \"$WORKING_DIR|$ZELLIJ_SESSION|$argv[1]|$argv[2]|$argv[3]\"\n"
+                       "end\n"))
       (let [result (run {:dir root}
                         (script "swarmforge.bb")
                         "--test-terminal-bridge"
@@ -159,8 +145,8 @@
                         "probe")]
         (is (str/includes? (:out result) (str root "|")))
         (is (str/includes? (:out result) "|swarmforge-specifier|SwarmForge Specifier|"))
-        (is (not (str/includes? (:out result) "cd ''")))
-        (is (not (str/includes? (:out result) "-S ''"))))
+        (is (str/includes? (:out result) (str root "|swarmforge-specifier|")))
+        (is (not (str/includes? (:out result) "cd ''"))))
       (finally
         (fs/delete-tree root)))))
 
@@ -230,8 +216,8 @@
             command (:out result)]
         (is (str/includes? command "grok --cwd "))
         (is (str/includes? command "--permission-mode acceptEdits"))
-        (is (str/includes? command "--rules \"$(cat "))
-        (is (str/includes? command "--verbatim \"$(cat "))
+        (is (str/includes? command "--rules (cat "))
+        (is (str/includes? command "--verbatim (cat "))
         (is (str/includes? command ".swarmforge/prompts/coder.md"))
         (is (fs/exists? (fs/path root ".swarmforge/prompts/coder.md"))))
       (finally
@@ -253,6 +239,42 @@
       (finally
         (fs/delete-tree root)))))
 
+(deftest additional-agent-backends-launch-interactively-in-the-assigned-worktree
+  (let [root (tmp-dir)]
+    (try
+      (doseq [[agent expected] [["qoder" "qodercli -w "]
+                               ["pi" "pi --name 'SwarmForge Coder'"]
+                               ["qwen" "qwen --prompt-interactive"]
+                               ["opencode" "opencode --dir "]]]
+        (let [result (run {:dir root}
+                          (script "swarmforge.bb")
+                          "--test-launch-command"
+                          (str root)
+                          agent)
+              command (:out result)]
+          (is (str/includes? command expected))
+          (is (str/includes? command ".swarmforge/prompts/coder.md"))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest swarmforge-parses-configurations-that-use-the-additional-agent-backends
+  (let [root (tmp-dir)
+        roles ["coordinator" "coder" "reviewer" "architect"]]
+    (try
+      (write-file (fs/path root "swarmforge/constitution.prompt") "Read articles.\n")
+      (write-file (fs/path root "swarmforge/swarmforge.conf")
+                  (str "window coordinator qoder master\n"
+                       "window coder qwen coder\n"
+                       "window reviewer pi reviewer\n"
+                       "window architect opencode architect\n"))
+      (doseq [role roles]
+        (write-file (fs/path root "swarmforge/roles" (str role ".prompt")) "role\n"))
+      (let [result (run {:dir root} (script "swarmforge.bb") "--test-parse" (str root))]
+        (doseq [agent ["qoder" "qwen" "pi" "opencode"]]
+          (is (str/includes? (:out result) agent))))
+      (finally
+        (fs/delete-tree root)))))
+
 (deftest window-watchdog-rewrites-window-state-and-id-list
   (let [root (tmp-dir)
         state-file (fs/path root "windows.tsv")
@@ -271,22 +293,6 @@
       (finally
         (fs/delete-tree root)))))
 
-(deftest swarmforge-detects-nonzero-pane-base-index
-  (let [root (tmp-dir)
-        sock (str root "/test.sock")
-        conf (fs/path root "tmux.conf")]
-    (try
-      (write-file conf "set -g base-index 1\nset -g pane-base-index 1\n")
-      (run {:dir root} "tmux" "-S" sock "-f" (str conf) "new-session" "-d" "-s" "probe" "sleep" "120")
-      (let [result (run {:dir root}
-                        (script "swarmforge.bb")
-                        "--test-tmux-base-indexes"
-                        sock)]
-        (is (= "1 1" (str/trim (:out result)))))
-      (finally
-        (run {:dir root :ok? false} "tmux" "-S" sock "kill-server")
-        (fs/delete-tree root)))))
-
 (deftest swarm-cleanup-tolerates-missing-runtime-state
   (let [root (tmp-dir)
         ids-file (fs/path root ".swarmforge/window-ids")]
@@ -295,7 +301,6 @@
       (let [result (run {:dir root
                          :env {"SWARMFORGE_TERMINAL_BACKEND" "none"}}
                         (str (fs/path scripts-dir "swarm-cleanup.sh"))
-                        "/tmp/nonexistent.sock"
                         (str ids-file))]
         (is (= 0 (:exit result)))
         (is (= "" (:err result))))
@@ -317,34 +322,36 @@
       (finally
         (fs/delete-tree root)))))
 
-(deftest close-swarm-kills-tmux-sessions-and-stops-daemon
+(deftest close-swarm-kills-zellij-sessions-and-stops-daemon
   (let [root (tmp-dir)
-        sock (str (fs/path root "swarm.sock"))
+        suffix (str (.toEpochMilli (java.time.Instant/now)) "-" (rand-int 100000))
+        session-a (str "swarmforge-test-coder-" suffix)
+        session-b (str "swarmforge-test-cleaner-" suffix)
         pid-file (fs/path root ".swarmforge/daemon/handoffd.pid")
         daemon (.start (java.lang.ProcessBuilder. ["sleep" "120"]))
         pid (str (.pid daemon))]
     (try
-      (write-file (fs/path root ".swarmforge/tmux-socket") (str sock "\n"))
       (write-file (fs/path root ".swarmforge/sessions.tsv")
-                  (str "1\tcoder\tswarmforge-coder\tCoder\tcodex\n"
-                       "2\tcleaner\tswarmforge-cleaner\tCleaner\tcodex\n"))
+                  (str "1\tcoder\t" session-a "\tCoder\tcodex\n"
+                       "2\tcleaner\t" session-b "\tCleaner\tcodex\n"))
       (write-file (fs/path root ".swarmforge/window-ids") "win-a\nwin-b\n")
       (write-file pid-file (str pid "\n"))
-      (run {:dir root} "tmux" "-S" sock "new-session" "-d" "-s" "swarmforge-coder" "sleep" "120")
-      (run {:dir root} "tmux" "-S" sock "new-session" "-d" "-s" "swarmforge-cleaner" "sleep" "120")
+      (run {:dir root} "zellij" "attach" "--create-background" session-a)
+      (run {:dir root} "zellij" "attach" "--create-background" session-b)
       (let [result (run {:dir root
                          :env {"SWARMFORGE_TERMINAL_BACKEND" "none"}}
                         (close-swarm)
-                        (str root))]
+                        (str root))
+            sessions-out (:out (run {:dir root :ok? false}
+                                    "zellij" "list-sessions" "--no-formatting"))]
         (is (= 0 (:exit result)))
-        (is (not= 0 (:exit (run {:dir root :ok? false}
-                                "tmux" "-S" sock "has-session" "-t" "swarmforge-coder"))))
-        (is (not= 0 (:exit (run {:dir root :ok? false}
-                                "tmux" "-S" sock "has-session" "-t" "swarmforge-cleaner"))))
+        (is (not (str/includes? sessions-out session-a)))
+        (is (not (str/includes? sessions-out session-b)))
         (is (not (fs/exists? pid-file)))
         (is (false? (.isAlive daemon))))
       (finally
         (when (.isAlive daemon)
           (.destroyForcibly daemon))
-        (run {:dir root :ok? false} "tmux" "-S" sock "kill-server")
+        (run {:dir root :ok? false} "zellij" "delete-session" "--force" session-a)
+        (run {:dir root :ok? false} "zellij" "delete-session" "--force" session-b)
         (fs/delete-tree root)))))

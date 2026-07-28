@@ -1,48 +1,48 @@
-#!/usr/bin/env zsh
-set -euo pipefail
+#!/usr/bin/env fish
 
-if [[ $# -lt 2 ]]; then
-  echo "Usage: swarm-cleanup.sh <tmux-socket> <window-ids-file> [session ...]" >&2
+if test (count $argv) -lt 1
+  echo "Usage: swarm-cleanup.sh <window-ids-file> [session ...]" >&2
   exit 1
-fi
+end
 
-TMUX_SOCKET="$1"
-WINDOW_IDS_FILE="$2"
-TERMINAL_BACKEND="${SWARMFORGE_TERMINAL_BACKEND:-terminal-app}"
-WORKING_DIR="$(cd "$(dirname "$WINDOW_IDS_FILE")/.." && pwd)"
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-shift
-shift
-
-has_command() {
-  command -v "$1" &>/dev/null
-}
+set -l WINDOW_IDS_FILE $argv[1]
+set -l sessions $argv[2..-1]
+set -l TERMINAL_BACKEND terminal-app
+if set -q SWARMFORGE_TERMINAL_BACKEND; and test -n "$SWARMFORGE_TERMINAL_BACKEND"
+  set TERMINAL_BACKEND $SWARMFORGE_TERMINAL_BACKEND
+end
+set -gx WORKING_DIR (realpath (dirname $WINDOW_IDS_FILE)/..)
+set -gx SCRIPT_DIR (dirname (realpath (status filename)))
 
 source "$SCRIPT_DIR/swarm-terminal-adapter.sh"
-load_terminal_backend "$TERMINAL_BACKEND"
+load_terminal_backend $TERMINAL_BACKEND
 
-if has_command bb; then
-  bb "$SCRIPT_DIR/stop_handoff_daemon.bb" "$WORKING_DIR" 2>/dev/null || true
+if type -q bb
+  bb "$SCRIPT_DIR/stop_handoff_daemon.bb" "$WORKING_DIR" 2>/dev/null; or true
 else
-  DAEMON_PID_FILE="$WORKING_DIR/.swarmforge/daemon/handoffd.pid"
-  if [[ -f "$DAEMON_PID_FILE" ]]; then
-    daemon_pid="$(< "$DAEMON_PID_FILE")"
-    if [[ "$daemon_pid" == <-> ]]; then
-      kill -TERM "$daemon_pid" 2>/dev/null || true
-    fi
-    rm -f "$DAEMON_PID_FILE"
-  fi
-fi
+  set -l daemon_pid_file "$WORKING_DIR/.swarmforge/daemon/handoffd.pid"
+  if test -f "$daemon_pid_file"
+    set -l daemon_pid (string trim < "$daemon_pid_file")
+    if string match -qr '^[0-9]+$' -- $daemon_pid
+      kill -TERM $daemon_pid 2>/dev/null; or true
+    end
+    rm -f "$daemon_pid_file"
+  end
+end
 
-for session in "$@"; do
-  tmux -S "$TMUX_SOCKET" kill-session -t "$session" 2>/dev/null || true
-done
+if type -q zellij
+  for session in $sessions
+    zellij delete-session --force $session 2>/dev/null; or true
+  end
+end
 
 sleep 1
 
-if [[ -f "$WINDOW_IDS_FILE" ]]; then
-  while IFS= read -r window_id; do
-    [[ -n "$window_id" ]] || continue
-    terminal_close_window "$window_id"
-  done < "$WINDOW_IDS_FILE"
-fi
+if test -f "$WINDOW_IDS_FILE"
+  while read -l window_id
+    test -n "$window_id"; or continue
+    terminal_close_window $window_id
+  end < "$WINDOW_IDS_FILE"
+end
+
+exit 0

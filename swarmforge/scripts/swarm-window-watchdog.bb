@@ -34,45 +34,48 @@
                         %)
                      (rows window-state-file))))
 
-(defn adapter-script [script-dir working-dir tmux-socket backend command & args]
-  (let [script (str "SCRIPT_DIR=" (sq (str script-dir)) "\n"
-                    "WORKING_DIR=" (sq (str working-dir)) "\n"
-                    "TMUX_SOCKET=" (sq tmux-socket) "\n"
+(defn adapter-script [script-dir working-dir backend command & args]
+  (let [script (str "set -gx SCRIPT_DIR " (sq (str script-dir)) "; "
+                    "set -gx WORKING_DIR " (sq (str working-dir)) "; "
                     "source " (sq (str (fs/path script-dir "swarm-terminal-adapter.sh")))
                     " && load_terminal_backend " (sq backend)
                     " && " command
                     (apply str (map #(str " " (sq %)) args)))]
-    ["zsh" "-c" script]))
+    ["fish" "-c" script]))
 
-(defn terminal-ok? [script-dir working-dir tmux-socket backend command & args]
+(defn terminal-ok? [script-dir working-dir backend command & args]
   (zero? (:exit (apply process/sh (concat [{:continue true}]
-                                          (apply adapter-script script-dir working-dir tmux-socket backend command args))))))
+                                          (apply adapter-script script-dir working-dir backend command args))))))
 
-(defn terminal-out [script-dir working-dir tmux-socket backend command & args]
-  (str/trim (:out (apply process/sh (apply adapter-script script-dir working-dir tmux-socket backend command args)))))
+(defn terminal-out [script-dir working-dir backend command & args]
+  (str/trim (:out (apply process/sh (apply adapter-script script-dir working-dir backend command args)))))
 
-(defn tmux-session? [tmux-socket session]
-  (zero? (:exit (process/sh {:continue true} "tmux" "-S" tmux-socket "has-session" "-t" session))))
+(defn session-alive? [session]
+  (let [result (process/sh {:continue true} "zellij" "list-sessions" "--no-formatting")]
+    (and (zero? (:exit result))
+         (some #(and (str/starts-with? % (str session " "))
+                     (not (str/includes? % "EXITED")))
+               (str/split-lines (:out result))))))
 
-(defn kill-session! [tmux-socket session]
-  (process/sh {:continue true} "tmux" "-S" tmux-socket "kill-session" "-t" session))
+(defn kill-session! [session]
+  (process/sh {:continue true} "zellij" "delete-session" "--force" session))
 
 (defn stop-handoff-daemon! [script-dir working-dir]
   (process/sh {:continue true}
               "bb" (str (fs/path script-dir "stop_handoff_daemon.bb"))
               (str working-dir)))
 
-(defn kill-all-sessions! [script-dir window-state-file working-dir tmux-socket backend]
+(defn kill-all-sessions! [script-dir window-state-file working-dir backend]
   (stop-handoff-daemon! script-dir working-dir)
   (doseq [{:keys [session]} (rows window-state-file)]
     (when-not (str/blank? session)
-      (kill-session! tmux-socket session)))
+      (kill-session! session)))
   (doseq [{:keys [window-id]} (rows window-state-file)]
     (when-not (str/blank? window-id)
-      (terminal-ok? script-dir working-dir tmux-socket backend "terminal_close_window" window-id))))
+      (terminal-ok? script-dir working-dir backend "terminal_close_window" window-id))))
 
 (defn -main [& args]
-  (let [[window-state-file window-ids-file cleanup-owner-index tmux-socket working-dir backend] args
+  (let [[window-state-file window-ids-file cleanup-owner-index working-dir backend] args
         window-state-file (fs/path window-state-file)
         window-ids-file (fs/path window-ids-file)
         backend (or backend "terminal-app")
@@ -85,22 +88,22 @@
       (when (fs/exists? window-state-file)
         (let [current-rows (rows window-state-file)
               cleanup-row (some #(when (= cleanup-owner-index (:index %)) %) current-rows)]
-          (when (and cleanup-row (tmux-session? tmux-socket (:session cleanup-row)))
+          (when (and cleanup-row (session-alive? (:session cleanup-row)))
             (let [cleanup-window-id (:window-id cleanup-row)]
-              (if (terminal-ok? script-dir working-dir tmux-socket backend "terminal_window_exists" cleanup-window-id)
+              (if (terminal-ok? script-dir working-dir backend "terminal_window_exists" cleanup-window-id)
                 (let [missing-counts (assoc missing-counts cleanup-owner-index 0)
                       missing-counts
                       (reduce
                        (fn [counts {:keys [index window-id session title]}]
                          (if (or (= index cleanup-owner-index)
-                                 (not (tmux-session? tmux-socket session)))
+                                 (not (session-alive? session)))
                            counts
-                           (if (terminal-ok? script-dir working-dir tmux-socket backend "terminal_window_exists" window-id)
+                           (if (terminal-ok? script-dir working-dir backend "terminal_window_exists" window-id)
                              (assoc counts index 0)
                              (let [count (inc (get counts index 0))]
                                (if (< count missing-threshold)
                                  (assoc counts index count)
-                                 (let [new-window-id (terminal-out script-dir working-dir tmux-socket backend
+                                 (let [new-window-id (terminal-out script-dir working-dir backend
                                                                    "terminal_open_session" session title cleanup-window-id)]
                                    (when-not (str/blank? new-window-id)
                                      (rewrite-window-id! window-state-file window-ids-file index new-window-id))
@@ -111,7 +114,7 @@
                   (recur missing-counts))
                 (let [count (inc (get missing-counts cleanup-owner-index 0))]
                   (if (>= count missing-threshold)
-                    (kill-all-sessions! script-dir window-state-file working-dir tmux-socket backend)
+                    (kill-all-sessions! script-dir window-state-file working-dir backend)
                     (do
                       (Thread/sleep 2000)
                       (recur (assoc missing-counts cleanup-owner-index count)))))))))))))
