@@ -15,13 +15,18 @@
   (let [cwd (fs/path (System/getProperty "user.dir"))]
     (if (fs/exists? (fs/path cwd ".swarmforge" "roles.tsv"))
       cwd
-      (let [common (:out (babashka.process/sh {:continue true} "git" "rev-parse" "--git-common-dir"))
-            common-path (when-not (str/blank? common)
-                          (let [path (fs/path (str/trim common))]
-                            (if (fs/absolute? path) path (fs/absolutize path))))
-            parent (some-> common-path fs/parent)]
-        (when (and parent (fs/exists? (fs/path parent ".swarmforge" "roles.tsv")))
-          parent)))))
+      (let [toplevel (:out (babashka.process/sh {:continue true} "git" "rev-parse" "--show-toplevel"))
+            toplevel-path (when-not (str/blank? toplevel)
+                            (fs/path (str/trim toplevel)))]
+        (if (and toplevel-path (fs/exists? (fs/path toplevel-path ".swarmforge" "roles.tsv")))
+          toplevel-path
+          (let [common (:out (babashka.process/sh {:continue true} "git" "rev-parse" "--git-common-dir"))
+                common-path (when-not (str/blank? common)
+                              (let [path (fs/path (str/trim common))]
+                                (if (fs/absolute? path) path (fs/absolutize path))))
+                parent (some-> common-path fs/parent)]
+            (when (and parent (fs/exists? (fs/path parent ".swarmforge" "roles.tsv")))
+              parent)))))))
 
 (defn pool-inbox []
   (when-let [role (not-empty (System/getenv "SWARMFORGE_ROLE"))]

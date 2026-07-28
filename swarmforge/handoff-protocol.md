@@ -59,6 +59,107 @@ Use `batch` for roles that should consume equal-priority queued handoffs as a
 single unit, such as six-pack `cleaner`, `architect`, `hardender`, and `QA`,
 and four-pack `architect`.
 
+## Pool Workers
+
+A role may run multiple worker instances that share a common task queue. This is
+useful when a single role cannot keep up with inbound handoff volume.
+
+### Config Syntax
+
+Insert a worker count between the role and agent fields:
+
+```text
+window <role> <count> <agent> <worktree> [task] [extra-cli-args...]
+```
+
+Example:
+
+```text
+window coder 3 codex work task
+```
+
+This expands to three workers: `coder-1`, `coder-2`, `coder-3`. Each gets its
+own Zellij session (`swarmforge-coder-1`, etc.), its own git worktree
+(`.worktrees/work-1`, `.worktrees/work-2`, `.worktrees/work-3`), and its own
+`SWARMFORGE_WORKER` environment variable for unique sender identity.
+
+When the count is omitted or is `1`, the role behaves as a single non-pooled
+worker.
+
+### Constraints
+
+- Pools support only `task` receive mode. Batch mode is rejected at config
+  parse time.
+- Pool workers require a dedicated worktree name. `master` and `none` are
+  rejected because each worker needs an isolated working directory.
+- The worker count must be at least 1.
+
+### Shared Queue Directory Layout
+
+Pool workers share one inbox queue under the main working directory:
+
+```text
+.swarmforge/handoffs/pools/<role>/inbox/
+  new/
+  dead_letter/
+```
+
+Each pool worker also retains its own per-worktree inbox structure for
+in-process and completed state:
+
+```text
+.worktrees/<worktree-N>/.swarmforge/handoffs/
+  outbox/
+  sent/
+  failed/
+  inbox/
+    new/          (unused for pool workers; claiming reads from the pool)
+    in_process/
+    completed/
+    dead_letter/  (unused for pool workers; dead-lettering writes to the pool)
+```
+
+### Delivery
+
+When `handoffd` delivers a handoff addressed to a pooled role, it writes one
+copy into the pool `new/` directory and sends a Zellij wake-up to every pool
+worker session. The first idle worker claims the task.
+
+### Claiming
+
+`ready_for_next_task.bb` detects pool membership by reading the eighth field of
+`.swarmforge/roles.tsv`. When a pool inbox is configured, the script claims
+from the pool `new/` directory instead of the worker's local `inbox/new/`.
+
+Claiming uses an atomic file move with a retry loop: if a peer worker moves a
+file between listing and claiming, the loss is skipped and the listing is
+retried until the queue is empty or a claim succeeds.
+
+### Worker Identity
+
+Pool workers set `SWARMFORGE_WORKER` (e.g., `coder-1`) in their environment.
+`swarm_handoff.bb` uses this token in handoff filenames and `id` headers so
+concurrent sends from different pool workers do not collide. The `from` header
+remains the role name.
+
+### Reaping
+
+The daemon reaps stale claims from each pool worker's `in_process/` directory.
+Requeued tasks return to the pool `new/` directory; dead-lettered tasks move to
+the pool `dead_letter/` directory. After requeuing, all pool worker sessions
+receive a wake-up notification.
+
+### roles.tsv Format
+
+The launcher writes an eighth tab-separated field containing the pool inbox
+path. Non-pooled roles have an empty eighth field:
+
+```text
+coder	work-1	/path/.worktrees/work-1	swarmforge-coder-1	Coder 1	codex	task	/path/.swarmforge/handoffs/pools/coder/inbox
+coder	work-2	/path/.worktrees/work-2	swarmforge-coder-2	Coder 2	codex	task	/path/.swarmforge/handoffs/pools/coder/inbox
+coordinator	master	/path	swarmforge-coordinator	Coordinator	codex	task	
+```
+
 ## Filename Format
 
 Handoff filenames should sort by priority, timestamp, and sequence:

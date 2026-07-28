@@ -414,3 +414,159 @@
         (run {:dir root :ok? false} "zellij" "delete-session" "--force" session-a)
         (run {:dir root :ok? false} "zellij" "delete-session" "--force" session-b)
         (fs/delete-tree root)))))
+
+(defn setup-pool-fixture! [root]
+  (let [pool-inbox (str (fs/path root ".swarmforge" "handoffs" "pools" "coder" "inbox"))
+        worker1-path (str (fs/path root ".worktrees" "work-1"))
+        worker2-path (str (fs/path root ".worktrees" "work-2"))
+        roles-content (str "coder\twork-1\t" worker1-path "\tswarmforge-coder-1\tCoder 1\tcodex\ttask\t" pool-inbox "\n"
+                           "coder\twork-2\t" worker2-path "\tswarmforge-coder-2\tCoder 2\tcodex\ttask\t" pool-inbox "\n"
+                           "coordinator\tmaster\t" root "\tswarmforge-coordinator\tCoordinator\tcodex\ttask\t\n")]
+    (write-file (fs/path root ".swarmforge/roles.tsv") roles-content)
+    (write-file (fs/path worker1-path ".swarmforge/roles.tsv") roles-content)
+    (write-file (fs/path worker2-path ".swarmforge/roles.tsv") roles-content)
+    (doseq [dir [(str (fs/path pool-inbox "new"))
+                 (str (fs/path pool-inbox "dead_letter"))
+                 (str (fs/path worker1-path ".swarmforge" "handoffs" "outbox" "tmp"))
+                 (str (fs/path worker1-path ".swarmforge" "handoffs" "sent"))
+                 (str (fs/path worker1-path ".swarmforge" "handoffs" "failed"))
+                 (str (fs/path worker1-path ".swarmforge" "handoffs" "inbox" "new"))
+                 (str (fs/path worker1-path ".swarmforge" "handoffs" "inbox" "in_process"))
+                 (str (fs/path worker1-path ".swarmforge" "handoffs" "inbox" "completed"))
+                 (str (fs/path worker1-path ".swarmforge" "handoffs" "inbox" "dead_letter"))
+                 (str (fs/path worker2-path ".swarmforge" "handoffs" "outbox" "tmp"))
+                 (str (fs/path worker2-path ".swarmforge" "handoffs" "sent"))
+                 (str (fs/path worker2-path ".swarmforge" "handoffs" "failed"))
+                 (str (fs/path worker2-path ".swarmforge" "handoffs" "inbox" "new"))
+                 (str (fs/path worker2-path ".swarmforge" "handoffs" "inbox" "in_process"))
+                 (str (fs/path worker2-path ".swarmforge" "handoffs" "inbox" "completed"))
+                 (str (fs/path worker2-path ".swarmforge" "handoffs" "inbox" "dead_letter"))
+                 (str (fs/path root ".swarmforge" "daemon"))]]
+      (fs/create-dirs dir))
+    {:pool-inbox pool-inbox :worker1-path worker1-path :worker2-path worker2-path}))
+
+(deftest handoffd-delivers-to-pool-inbox
+  (let [root (tmp-dir)]
+    (try
+      (let [{:keys [pool-inbox worker1-path]} (setup-pool-fixture! root)
+            handoff-content (str "id: 20260728T120000Z_000001_from_coordinator\n"
+                                 "from: coordinator\n"
+                                 "to: coder\n"
+                                 "priority: 50\n"
+                                 "type: note\n"
+                                 "created_at: 2026-07-28T12:00:00Z\n"
+                                 "\n"
+                                 "Re-read your role and constitution.\n\nHello pool\n")
+            outbox-file (fs/path worker1-path ".swarmforge" "handoffs" "outbox"
+                                 "50_20260728T120000Z_000001_from_coordinator_to_coder.handoff")]
+        (write-file outbox-file handoff-content)
+        (run {:dir root :env {"SWARMFORGE_NOTIFY" "0"}}
+             (script "handoffd.bb") "--poll-once" (str root))
+        (let [delivered (fs/path pool-inbox "new"
+                                 "50_20260728T120000Z_000001_from_coordinator_to_coder.handoff")]
+          (is (fs/exists? delivered))
+          (is (str/includes? (slurp (str delivered)) "recipient: coder"))
+          (is (str/includes? (slurp (str delivered)) "enqueued_at:"))
+          (is (not (fs/exists? outbox-file)))
+          (is (fs/exists? (fs/path worker1-path ".swarmforge" "handoffs" "sent"
+                                   "50_20260728T120000Z_000001_from_coordinator_to_coder.handoff")))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest ready-for-next-task-claims-from-pool-inbox
+  (let [root (tmp-dir)]
+    (try
+      (let [{:keys [pool-inbox worker1-path]} (setup-pool-fixture! root)
+            handoff-content (str "id: 20260728T120000Z_000001_from_coordinator\n"
+                                 "from: coordinator\n"
+                                 "to: coder\n"
+                                 "recipient: coder\n"
+                                 "priority: 50\n"
+                                 "type: note\n"
+                                 "created_at: 2026-07-28T12:00:00Z\n"
+                                 "enqueued_at: 2026-07-28T12:00:01Z\n"
+                                 "\n"
+                                 "Re-read your role and constitution.\n\nPool task payload\n")]
+        (write-file (fs/path pool-inbox "new"
+                             "50_20260728T120000Z_000001_from_coordinator_to_coder.handoff")
+                    handoff-content)
+        (let [result (run {:dir worker1-path
+                           :env {"SWARMFORGE_ROLE" "coder"
+                                 "SWARMFORGE_WORKER" "coder-1"}}
+                          (script "ready_for_next_task.bb"))]
+          (is (str/includes? (:out result) "TASK:"))
+          (is (str/includes? (:out result) "FROM: coordinator"))
+          (is (str/includes? (:out result) "Pool task payload"))
+          (is (not (fs/exists? (fs/path pool-inbox "new"
+                                        "50_20260728T120000Z_000001_from_coordinator_to_coder.handoff"))))
+          (let [claimed (fs/path worker1-path ".swarmforge" "handoffs" "inbox" "in_process"
+                                 "50_20260728T120000Z_000001_from_coordinator_to_coder.handoff")]
+            (is (fs/exists? claimed))
+            (is (str/includes? (slurp (str claimed)) "dequeued_at:")))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest handoffd-reaps-stale-pool-claims
+  (let [root (tmp-dir)]
+    (try
+      (let [{:keys [pool-inbox worker1-path]} (setup-pool-fixture! root)
+            stale-time (.toString (.minusSeconds (java.time.Instant/now) 7200))
+            handoff-content (str "id: 20260728T100000Z_000001_from_coordinator\n"
+                                 "from: coordinator\n"
+                                 "to: coder\n"
+                                 "recipient: coder\n"
+                                 "priority: 50\n"
+                                 "type: note\n"
+                                 "created_at: 2026-07-28T10:00:00Z\n"
+                                 "enqueued_at: 2026-07-28T10:00:01Z\n"
+                                 "dequeued_at: " stale-time "\n"
+                                 "\n"
+                                 "Stale pool task\n")]
+        (write-file (fs/path worker1-path ".swarmforge" "handoffs" "inbox" "in_process"
+                             "50_20260728T100000Z_000001_from_coordinator_to_coder.handoff")
+                    handoff-content)
+        (run {:dir root :env {"SWARMFORGE_NOTIFY" "0"
+                              "SWARMFORGE_LEASE_SECONDS" "3600"}}
+             (script "handoffd.bb") "--reap-once" (str root))
+        (let [requeued (fs/path pool-inbox "new"
+                                "50_20260728T100000Z_000001_from_coordinator_to_coder.handoff")]
+          (is (fs/exists? requeued))
+          (is (str/includes? (slurp (str requeued)) "attempts: 1"))
+          (is (str/includes? (slurp (str requeued)) "requeued_at:"))
+          (is (not (fs/exists? (fs/path worker1-path ".swarmforge" "handoffs" "inbox" "in_process"
+                                        "50_20260728T100000Z_000001_from_coordinator_to_coder.handoff"))))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest handoffd-dead-letters-pool-claims-at-max-attempts
+  (let [root (tmp-dir)]
+    (try
+      (let [{:keys [pool-inbox worker1-path]} (setup-pool-fixture! root)
+            stale-time (.toString (.minusSeconds (java.time.Instant/now) 7200))
+            handoff-content (str "id: 20260728T100000Z_000001_from_coordinator\n"
+                                 "from: coordinator\n"
+                                 "to: coder\n"
+                                 "recipient: coder\n"
+                                 "priority: 50\n"
+                                 "type: note\n"
+                                 "created_at: 2026-07-28T10:00:00Z\n"
+                                 "enqueued_at: 2026-07-28T10:00:01Z\n"
+                                 "dequeued_at: " stale-time "\n"
+                                 "attempts: 3\n"
+                                 "\n"
+                                 "Exhausted pool task\n")]
+        (write-file (fs/path worker1-path ".swarmforge" "handoffs" "inbox" "in_process"
+                             "50_20260728T100000Z_000001_from_coordinator_to_coder.handoff")
+                    handoff-content)
+        (run {:dir root :env {"SWARMFORGE_NOTIFY" "0"
+                              "SWARMFORGE_LEASE_SECONDS" "3600"
+                              "SWARMFORGE_MAX_ATTEMPTS" "3"}}
+             (script "handoffd.bb") "--reap-once" (str root))
+        (let [dead (fs/path pool-inbox "dead_letter"
+                            "50_20260728T100000Z_000001_from_coordinator_to_coder.handoff")]
+          (is (fs/exists? dead))
+          (is (str/includes? (slurp (str dead)) "dead_lettered_at:"))
+          (is (not (fs/exists? (fs/path pool-inbox "new"
+                                        "50_20260728T100000Z_000001_from_coordinator_to_coder.handoff"))))))
+      (finally
+        (fs/delete-tree root)))))

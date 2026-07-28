@@ -260,6 +260,33 @@ Backends can be mixed by role. For example:
 
 SwarmForge starts every backend in its assigned worktree and gives it the role instructions as its initial interactive prompt. Qwen uses `--prompt-interactive` rather than its headless `--prompt` mode so it remains available for handoffs. Install and authenticate each CLI before starting the swarm; the executable names are `qodercli`, `pi`, `qwen`, and `opencode`.
 
+### Pool Workers
+
+A role can run multiple worker instances that share a common task queue. Insert a worker count between the role and agent fields:
+
+```conf
+window <role> <count> <agent> <worktree> [task] [extra-cli-args...]
+```
+
+Example:
+
+```conf
+window coordinator codex master
+window coder 3 codex work task
+```
+
+This expands `coder` into three workers (`coder-1`, `coder-2`, `coder-3`), each with its own Zellij session, git worktree (`.worktrees/work-1`, `work-2`, `work-3`), and `SWARMFORGE_WORKER` environment variable for unique sender identity.
+
+Pool workers share a single inbox queue at `.swarmforge/handoffs/pools/<role>/inbox/`. When a handoff is addressed to a pooled role, the daemon writes one copy to the shared queue and wakes all pool workers; the first idle worker claims the task. Claiming is safe under concurrency: workers atomically move files from the queue, and lost races are retried.
+
+Constraints:
+
+- Pools support only `task` receive mode (not `batch`).
+- Pool workers require a dedicated worktree name (`master` and `none` are rejected).
+- The worker count must be at least 1.
+
+See [swarmforge/handoff-protocol.md](swarmforge/handoff-protocol.md) for full pool protocol details including directory layout, reaping, and `roles.tsv` format.
+
 ## Zellij Behavior
 
 SwarmForge creates one Zellij session per role, named `swarmforge-<role>`, on the user's Zellij server. There is no per-project socket, so two swarms using the same role name on one machine would collide; run one swarm at a time or use distinct role names. You can reattach to any agent manually with `zellij attach swarmforge-<role>`. Shutdown deletes the sessions outright, so no resurrectable EXITED sessions are left behind.
