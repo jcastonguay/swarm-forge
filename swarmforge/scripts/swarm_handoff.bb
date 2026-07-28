@@ -75,6 +75,12 @@
     role
     (exit! 1 "Set SWARMFORGE_ROLE.")))
 
+(defn sender-token []
+  ;; Pool workers share one role but need unique filenames/ids because each
+  ;; worktree has its own sequence counter.
+  (or (not-empty (System/getenv "SWARMFORGE_WORKER"))
+      (sender-role)))
+
 (defn state-dir []
   (fs/path (System/getProperty "user.dir") ".swarmforge" "handoffs"))
 
@@ -271,11 +277,12 @@
   (let [timestamp-id (id-timestamp)
         created-at (timestamp)
         sequence (next-sequence)
-        id (str timestamp-id "_" sequence "_from_" sender)
+        token (sender-token)
+        id (str timestamp-id "_" sequence "_from_" token)
         recipient-slug (str/join "_" recipients)
         priority (get headers "priority")
         type (get headers "type")
-        filename (str priority "_" timestamp-id "_" sequence "_from_" sender "_to_" recipient-slug ".handoff")
+        filename (str priority "_" timestamp-id "_" sequence "_from_" token "_to_" recipient-slug ".handoff")
         outbox-dir (fs/path (state-dir) "outbox")
         tmp-dir (fs/path outbox-dir "tmp")
         tmp-file (fs/path tmp-dir (str filename ".tmp"))

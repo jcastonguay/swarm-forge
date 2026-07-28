@@ -21,18 +21,21 @@
 
 (def lease-seconds (env-long "SWARMFORGE_LEASE_SECONDS" 3600))
 (def max-attempts (env-long "SWARMFORGE_MAX_ATTEMPTS" 3))
+(def notify-enabled? (not= "0" (System/getenv "SWARMFORGE_NOTIFY")))
 
 (defn usage []
   (binding [*out* *err*]
-    (println "Usage: handoffd.bb [--reap-once] <project-root>"))
+    (println "Usage: handoffd.bb [--reap-once|--poll-once] <project-root>"))
   (System/exit 1))
 
-(def reap-once? (= "--reap-once" (first *command-line-args*)))
+(def run-mode (first *command-line-args*))
+(def reap-once? (= "--reap-once" run-mode))
+(def poll-once? (= "--poll-once" run-mode))
 
 (def project-root
   (or (last *command-line-args*) (usage)))
 
-(when (and reap-once? (< (count *command-line-args*) 2))
+(when (and (or reap-once? poll-once?) (< (count *command-line-args*) 2))
   (usage))
 
 (def state-dir (fs/path project-root ".swarmforge"))
@@ -58,18 +61,31 @@
     (str/split-lines (slurp (str path)))))
 
 (defn load-roles []
-  (into {}
-        (for [line (read-lines roles-file)
-              :when (not (str/blank? line))
-              :let [[role worktree-name worktree-path session display agent receive-mode]
-                    (str/split line #"\t")]]
-          [role {:role role
+  (let [rows (vec
+              (for [line (read-lines roles-file)
+                    :when (not (str/blank? line))
+                    :let [fields (str/split line #"\t")
+                          [role worktree-name worktree-path session display agent receive-mode] fields
+                          pool-inbox (let [value (nth fields 7 nil)]
+                                       (when-not (str/blank? value) value))]]
+                {:role role
                  :worktree-name worktree-name
                  :worktree-path worktree-path
                  :session session
                  :display display
                  :agent agent
-                 :receive-mode (or receive-mode "task")}])))
+                 :receive-mode (or receive-mode "task")
+                 :pool-inbox pool-inbox}))
+        by-role (reduce
+                 (fn [acc row]
+                   (update acc (:role row)
+                           (fn [existing]
+                             (if existing
+                               (update existing :sessions conj (:session row))
+                               (assoc row :sessions [(:session row)])))))
+                 {}
+                 rows)]
+    {:rows rows :by-role by-role}))
 
 (defn parse-message [path]
   (let [content (slurp (str path))
@@ -105,17 +121,27 @@
       (assoc-in [:headers "enqueued_at"] (now))))
 
 (defn target-path [role-info filename]
-  (fs/path (:worktree-path role-info)
-           ".swarmforge" "handoffs" "inbox" "new" filename))
+  (if-let [pool-inbox (:pool-inbox role-info)]
+    (fs/path pool-inbox "new" filename)
+    (fs/path (:worktree-path role-info)
+             ".swarmforge" "handoffs" "inbox" "new" filename)))
 
 (defn notify! [session]
-  (let [send-text (sh "zellij" "--session" session "action" "write-chars" wake-message)
-        _ (Thread/sleep 150)
-        send-enter (sh "zellij" "--session" session "action" "send-keys" "Enter")]
-    (when-not (zero? (:exit send-text))
-      (throw (ex-info "zellij send text failed" send-text)))
-    (when-not (zero? (:exit send-enter))
-      (throw (ex-info "zellij send Enter failed" send-enter)))))
+  (when notify-enabled?
+    (let [send-text (sh "zellij" "--session" session "action" "write-chars" wake-message)
+          _ (Thread/sleep 150)
+          send-enter (sh "zellij" "--session" session "action" "send-keys" "Enter")]
+      (when-not (zero? (:exit send-text))
+        (throw (ex-info "zellij send text failed" send-text)))
+      (when-not (zero? (:exit send-enter))
+        (throw (ex-info "zellij send Enter failed" send-enter))))))
+
+(defn notify-all! [role-info]
+  (doseq [session (:sessions role-info)]
+    (try
+      (notify! session)
+      (catch Exception e
+        (log! "notify-failed" (:role role-info) session (.getMessage e))))))
 
 (defn move-with-collision [source target-dir]
   (fs/create-dirs target-dir)
@@ -133,7 +159,7 @@
     (spit (str path ".error") (str reason "\n"))
     (move-with-collision path failed-dir)))
 
-(defn deliver! [roles sender-role path]
+(defn deliver! [by-role sender-row path]
   (let [filename (fs/file-name path)
         message (parse-message path)
         headers (:headers message)
@@ -142,7 +168,7 @@
       (fail! path "missing to header")
       (do
         (doseq [recipient recipients]
-          (let [role-info (get roles recipient)]
+          (let [role-info (get by-role recipient)]
             (when-not role-info
               (throw (ex-info (str "unknown recipient " recipient) {:recipient recipient})))
             (let [target (target-path role-info filename)
@@ -150,9 +176,11 @@
               (fs/create-dirs (fs/parent target))
               (when-not (fs/exists? target)
                 (spit (str target) (render-message (:headers delivered) (:body delivered))))
-              (notify! (:session role-info)))))
+              (if (:pool-inbox role-info)
+                (notify-all! role-info)
+                (notify! (:session role-info))))))
         (move-with-collision path
-                             (fs/path (get-in roles [sender-role :worktree-path])
+                             (fs/path (:worktree-path sender-row)
                                       ".swarmforge" "handoffs" "sent"))
         (log! "delivered" (str path))))))
 
@@ -244,11 +272,15 @@
         (fs/delete batch-dir)
         (boolean (some true? requeued))))))
 
-(defn reap-role! [role-info]
-  (let [inbox (fs/path (:worktree-path role-info) ".swarmforge" "handoffs" "inbox")
+(defn reap-role! [row sessions]
+  (let [inbox (fs/path (:worktree-path row) ".swarmforge" "handoffs" "inbox")
         in-process (fs/path inbox "in_process")
-        new-dir (fs/path inbox "new")
-        dl-dir (fs/path inbox "dead_letter")]
+        new-dir (if-let [pool (:pool-inbox row)]
+                  (fs/path pool "new")
+                  (fs/path inbox "new"))
+        dl-dir (if-let [pool (:pool-inbox row)]
+                 (fs/path pool "dead_letter")
+                 (fs/path inbox "dead_letter"))]
     (when (fs/exists? in-process)
       (let [entries (sort-by #(fs/file-name %) (fs/list-dir in-process))
             results (doall
@@ -264,17 +296,19 @@
 
                          :else false)))]
         (when (some true? results)
-          (try
-            (notify! (:session role-info))
-            (catch Exception e
-              (log! "reap-notify-failed" (:role role-info) (.getMessage e)))))))))
+          (doseq [session sessions]
+            (try
+              (notify! session)
+              (catch Exception e
+                (log! "reap-notify-failed" (:role row) session (.getMessage e))))))))))
 
 (defn reap-once! []
-  (doseq [[role role-info] (load-roles)]
-    (try
-      (reap-role! role-info)
-      (catch Exception e
-        (log! "reap-error" role (.getMessage e))))))
+  (let [{:keys [rows by-role]} (load-roles)]
+    (doseq [row rows]
+      (try
+        (reap-role! row (get-in by-role [(:role row) :sessions]))
+        (catch Exception e
+          (log! "reap-error" (:role row) (.getMessage e)))))))
 
 (defn should-stop? []
   (or @stopping-flag (fs/exists? stop-file)))
@@ -288,12 +322,12 @@
 
 (defn poll-once! []
   (when-not (should-stop?)
-    (let [roles (load-roles)]
-      (doseq [[role role-info] roles
-              path (or (outbox-files role-info) [])
+    (let [{:keys [rows by-role]} (load-roles)]
+      (doseq [row rows
+              path (or (outbox-files row) [])
               :while (not (should-stop?))]
         (try
-          (deliver! roles role path)
+          (deliver! by-role row path)
           (catch Exception e
             (log! "error" (str path) (.getMessage e))
             (try
@@ -326,6 +360,7 @@
       (fs/delete-if-exists pid-file)
       (log! "stopped"))))
 
-(if reap-once?
-  (reap-once!)
-  (-main))
+(cond
+  reap-once? (reap-once!)
+  poll-once? (poll-once!)
+  :else (-main))

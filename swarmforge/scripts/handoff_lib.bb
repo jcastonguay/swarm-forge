@@ -54,6 +54,10 @@
   (let [mode (nth (role-row role-name) 6 "")]
     (if (str/blank? mode) "task" mode)))
 
+(defn role-pool-inbox [role-name]
+  (let [pool (nth (role-row role-name) 7 "")]
+    (when-not (str/blank? pool) pool)))
+
 (defn timestamp []
   (.format java.time.format.DateTimeFormatter/ISO_INSTANT
            (java.time.Instant/now)))
@@ -167,6 +171,9 @@
       "role-known" (System/exit (if (role-known? (second args)) 0 1))
       "role-worktree-name" (println (role-worktree-name (second args)))
       "role-receive-mode" (println (role-receive-mode (second args)))
+      "role-pool-inbox" (if-let [pool (role-pool-inbox (second args))]
+                          (println pool)
+                          (System/exit 1))
       "timestamp" (println (timestamp))
       "id-timestamp" (println (id-timestamp))
       "valid-priority" (System/exit (if (valid-priority? (second args)) 0 1))

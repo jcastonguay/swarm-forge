@@ -127,6 +127,65 @@
       (finally
         (fs/delete-tree root)))))
 
+(deftest swarmforge-launcher-expands-pool-workers
+  (let [root (tmp-dir)]
+    (try
+      (write-file (fs/path root "swarmforge/constitution.prompt")
+                  "Read articles.\n")
+      (write-file (fs/path root "swarmforge/swarmforge.conf")
+                  (str "window coordinator codex master\n"
+                       "window coder 3 codex work task\n"))
+      (write-file (fs/path root "swarmforge/roles/coordinator.prompt") "coordinator\n")
+      (write-file (fs/path root "swarmforge/roles/coder.prompt") "coder\n")
+      (let [result (run {:dir root} (script "swarmforge.bb") "--test-parse" (str root))
+            out (:out result)
+            pool-path (str (fs/path root ".swarmforge" "handoffs" "pools" "coder" "inbox"))]
+        (doseq [i [1 2 3]]
+          (is (str/includes? out (str "coder Coder " i " "
+                                      (fs/path root ".worktrees" (str "work-" i))
+                                      " task")))
+          (is (str/includes? out (str "coder\twork-" i "\t"
+                                      (fs/path root ".worktrees" (str "work-" i))
+                                      "\tswarmforge-coder-" i "\tCoder " i
+                                      "\tcodex\ttask\t" pool-path "\n"))))
+        (is (str/includes? out (str "coordinator\tmaster\t" root
+                                    "\tswarmforge-coordinator\tCoordinator\tcodex\ttask\t\n"))))
+      (finally
+        (fs/delete-tree root)))))
+
+(deftest swarmforge-launcher-rejects-invalid-pool-configs
+  (doseq [[conf-line expected]
+          [["window coder 2 codex work batch" "pools support only task receive mode"]
+           ["window coder 0 codex work" "must be at least 1"]
+           ["window coder 2 codex master" "pool workers need a dedicated worktree"]]]
+    (let [root (tmp-dir)]
+      (try
+        (write-file (fs/path root "swarmforge/constitution.prompt")
+                    "Read articles.\n")
+        (write-file (fs/path root "swarmforge/swarmforge.conf")
+                    (str conf-line "\n"))
+        (write-file (fs/path root "swarmforge/roles/coder.prompt") "coder\n")
+        (let [result (run {:dir root :ok? false} (script "swarmforge.bb") "--test-parse" (str root))]
+          (is (= 1 (:exit result)) conf-line)
+          (is (str/includes? (:err result) expected) conf-line))
+        (finally
+          (fs/delete-tree root))))))
+
+(deftest handoff-lib-reports-pool-inbox
+  (let [root (tmp-dir)
+        pool-path (str (fs/path root ".swarmforge" "handoffs" "pools" "coder" "inbox"))]
+    (try
+      (write-file (fs/path root ".swarmforge/roles.tsv")
+                  (str "coder\twork-1\t" root "/.worktrees/work-1\tswarmforge-coder-1\tCoder 1\tcodex\ttask\t" pool-path "\n"
+                       "coder\twork-2\t" root "/.worktrees/work-2\tswarmforge-coder-2\tCoder 2\tcodex\ttask\t" pool-path "\n"
+                       "cleaner\tcleaner\t" root "/.worktrees/cleaner\tsession\tCleaner\tcodex\ttask\t\n"))
+      (let [pooled (run {:dir root} (script "handoff_lib.bb") "role-pool-inbox" "coder")
+            plain (run {:dir root :ok? false} (script "handoff_lib.bb") "role-pool-inbox" "cleaner")]
+        (is (= pool-path (str/trim (:out pooled))))
+        (is (= 1 (:exit plain))))
+      (finally
+        (fs/delete-tree root)))))
+
 (deftest swarmforge-terminal-bridge-preserves-adapter-globals
   (let [root (tmp-dir)]
     (try

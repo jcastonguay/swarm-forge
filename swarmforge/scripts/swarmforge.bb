@@ -123,7 +123,13 @@
             (let [fields (str/split line #"\s+")]
               (when (< (count fields) 4)
                 (fail! (str red "Error:" reset " Invalid config line " line-no ": " line)))
-              (let [[keyword role agent worktree & trailing] fields
+              (let [[keyword role] fields
+                    count-token (when (re-matches #"[0-9]+" (nth fields 2))
+                                  (nth fields 2))
+                    worker-count (if count-token (Long/parseLong count-token) 1)
+                    [agent worktree & trailing] (drop (if count-token 3 2) fields)
+                    _ (when (or (nil? agent) (nil? worktree))
+                        (fail! (str red "Error:" reset " Invalid config line " line-no ": " line)))
                     agent (str/lower-case agent)
                     receive-mode (if (#{"task" "batch"} (first trailing))
                                    (first trailing)
@@ -139,8 +145,12 @@
                   (fail! (str red "Error:" reset " Invalid role '" role "' on line " line-no ": role names may not contain underscores")))
                 (when (contains? roles role)
                   (fail! (str red "Error:" reset " Duplicate role '" role "' in " (:config-file ctx))))
-                (when (and (not (#{"none" "master"} worktree)) (contains? worktrees worktree))
-                  (fail! (str red "Error:" reset " Duplicate worktree '" worktree "' in " (:config-file ctx))))
+                (when (and count-token (zero? worker-count))
+                  (fail! (str red "Error:" reset " Invalid worker count '" count-token "' for role '" role "' on line " line-no ": must be at least 1")))
+                (when (and (> worker-count 1) (= "batch" receive-mode))
+                  (fail! (str red "Error:" reset " Invalid pool for role '" role "' on line " line-no ": pools support only task receive mode")))
+                (when (and (> worker-count 1) (#{"none" "master"} worktree))
+                  (fail! (str red "Error:" reset " Invalid pool for role '" role "' on line " line-no ": pool workers need a dedicated worktree, not '" worktree "'")))
                 (when (or (str/includes? worktree "/") (#{"." ".."} worktree))
                   (fail! (str red "Error:" reset " Invalid worktree '" worktree "' for role '" role "'")))
                 (when-not (#{"claude" "codex" "copilot" "grok"
@@ -150,21 +160,43 @@
                   (fail! (str red "Error:" reset " Invalid receive mode '" receive-mode "' for role '" role "' on line " line-no ": expected task or batch")))
                 (when-not (fs/exists? (fs/path roles-dir (str role ".prompt")))
                   (fail! (str red "Error:" reset " Missing role prompt " (fs/path roles-dir (str role ".prompt")))))
-                (let [worktree-path (if (#{"none" "master"} worktree)
-                                      working-dir
-                                      (worktree-path-for-name worktrees-dir worktree))
-                      row {:role role
-                           :agent agent
-                           :session (session-name-for-role role)
-                           :display-name (display-name-for-role role)
-                           :worktree-name worktree
-                           :worktree-path worktree-path
-                           :receive-mode receive-mode
-                           :extra-args extra-args}]
-                  (recur (next lines)
-                         (conj rows row)
-                         (conj roles role)
-                         (cond-> worktrees (not (#{"none" "master"} worktree)) (conj worktree))))))))
+                (let [worktree-names (if (< worker-count 2)
+                                       [worktree]
+                                       (mapv #(str worktree "-" %) (range 1 (inc worker-count))))]
+                  (when (and (not (#{"none" "master"} worktree))
+                             (some #(contains? worktrees %) worktree-names))
+                    (fail! (str red "Error:" reset " Duplicate worktree '" worktree "' in " (:config-file ctx))))
+                  (let [rows-for-line
+                        (if (< worker-count 2)
+                          [{:role role
+                            :agent agent
+                            :session (session-name-for-role role)
+                            :display-name (display-name-for-role role)
+                            :worktree-name worktree
+                            :worktree-path (if (#{"none" "master"} worktree)
+                                             working-dir
+                                             (worktree-path-for-name worktrees-dir worktree))
+                            :receive-mode receive-mode
+                            :extra-args extra-args}]
+                          (let [pool-inbox (str (fs/path working-dir ".swarmforge" "handoffs" "pools" role "inbox"))]
+                            (vec
+                             (for [i (range 1 (inc worker-count))
+                                   :let [worker-worktree (str worktree "-" i)]]
+                               {:role role
+                                :agent agent
+                                :session (str (session-name-for-role role) "-" i)
+                                :display-name (str (display-name-for-role role) " " i)
+                                :worktree-name worker-worktree
+                                :worktree-path (worktree-path-for-name worktrees-dir worker-worktree)
+                                :receive-mode receive-mode
+                                :extra-args extra-args
+                                :worker (str role "-" i)
+                                :pool-inbox pool-inbox}))))]
+                    (recur (next lines)
+                           (into rows rows-for-line)
+                           (conj roles role)
+                           (cond-> worktrees
+                             (not (#{"none" "master"} worktree)) (into worktree-names)))))))))
         (do
           (when (empty? rows)
             (fail! (str red "Error:" reset " No windows defined in " (:config-file ctx))))
@@ -183,14 +215,15 @@
   (spit (str (:roles-file ctx))
         (apply str
                (for [row (:roles ctx)]
-                 (format "%s\t%s\t%s\t%s\t%s\t%s\t%s\n"
+                 (format "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n"
                          (:role row)
                          (:worktree-name row)
                          (:worktree-path row)
                          (:session row)
                          (:display-name row)
                          (:agent row)
-                         (:receive-mode row))))))
+                         (:receive-mode row)
+                         (or (:pool-inbox row) ""))))))
 
 (def required-helpers
   ["handoff_lib.bb" "swarm_handoff.sh" "swarm_handoff.bb"
@@ -238,7 +271,10 @@
 (defn prepare-handoff-dirs! [ctx]
   (doseq [row (:roles ctx)
           dir ["outbox/tmp" "sent" "failed" "inbox/new" "inbox/in_process" "inbox/completed" "inbox/dead_letter"]]
-    (fs/create-dirs (fs/path (:worktree-path row) ".swarmforge" "handoffs" dir))))
+    (fs/create-dirs (fs/path (:worktree-path row) ".swarmforge" "handoffs" dir)))
+  (doseq [pool-inbox (distinct (keep :pool-inbox (:roles ctx)))
+          dir ["new" "dead_letter"]]
+    (fs/create-dirs (fs/path pool-inbox dir))))
 
 (defn sync-worktree-scripts! [ctx]
   (doseq [row (:roles ctx)
@@ -305,6 +341,8 @@
                           (fs/path role-worktree "swarmforge" "scripts"))
         prompt-file (fs/path (:prompts-dir ctx) (str role ".md"))
         base (str "set -gx SWARMFORGE_ROLE " (sq role) "; "
+                  (when-let [worker (:worker row)]
+                    (str "set -gx SWARMFORGE_WORKER " (sq worker) "; "))
                   "set -gx PATH " (sq (str role-script-dir)) " $PATH; "
                   "cd " (sq (str role-worktree)) "; ")]
     (write-agent-instruction-file! role prompt-file)

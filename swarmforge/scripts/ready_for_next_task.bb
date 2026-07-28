@@ -2,6 +2,7 @@
 
 (ns ready-for-next-task
   (:require [babashka.fs :as fs]
+            [babashka.process]
             [clojure.string :as str]))
 
 (defn state-dir []
@@ -9,6 +10,29 @@
 
 (defn inbox-dir []
   (fs/path (state-dir) "inbox"))
+
+(defn project-root []
+  (let [cwd (fs/path (System/getProperty "user.dir"))]
+    (if (fs/exists? (fs/path cwd ".swarmforge" "roles.tsv"))
+      cwd
+      (let [common (:out (babashka.process/sh {:continue true} "git" "rev-parse" "--git-common-dir"))
+            common-path (when-not (str/blank? common)
+                          (let [path (fs/path (str/trim common))]
+                            (if (fs/absolute? path) path (fs/absolutize path))))
+            parent (some-> common-path fs/parent)]
+        (when (and parent (fs/exists? (fs/path parent ".swarmforge" "roles.tsv")))
+          parent)))))
+
+(defn pool-inbox []
+  (when-let [role (not-empty (System/getenv "SWARMFORGE_ROLE"))]
+    (when-let [root (project-root)]
+      (some (fn [line]
+              (let [fields (str/split line #"\t" -1)
+                    pool (nth fields 7 nil)]
+                (when (and (= role (first fields))
+                           (not (str/blank? pool)))
+                  (fs/path pool))))
+            (str/split-lines (slurp (str (fs/path root ".swarmforge" "roles.tsv"))))))))
 
 (defn timestamp []
   (.format java.time.format.DateTimeFormatter/ISO_INSTANT
@@ -87,11 +111,40 @@
       (println line)))
   (System/exit status))
 
+(defn claim-next!
+  "Claims the first available file from source-dir into in-process-dir.
+  A pool peer may move a file away between listing and claiming; those
+  losses are skipped and the listing is retried until the queue is empty."
+  [source-dir in-process-dir]
+  (loop []
+    (let [new-files (handoff-files source-dir)]
+      (if (empty? new-files)
+        (println "NO_TASK")
+        (let [claimed (reduce
+                       (fn [_ source-file]
+                         (let [target-file (fs/path in-process-dir (fs/file-name source-file))]
+                           (when (fs/exists? target-file)
+                             (fail! 2 (str "AMBIGUOUS_TASK_STATE: target in-process file already exists: " target-file)))
+                           (try
+                             (fs/move source-file target-file)
+                             (reduced target-file)
+                             (catch java.nio.file.NoSuchFileException _ nil))))
+                       nil
+                       new-files)]
+          (if claimed
+            (do
+              (set-header! claimed "dequeued_at" (timestamp))
+              (print-task claimed))
+            (recur)))))))
+
 (defn -main []
   (let [inbox (inbox-dir)
         new-dir (fs/path inbox "new")
         in-process-dir (fs/path inbox "in_process")
-        completed-dir (fs/path inbox "completed")]
+        completed-dir (fs/path inbox "completed")
+        source-dir (if-let [pool (pool-inbox)]
+                     (fs/path pool "new")
+                     new-dir)]
     (doseq [dir [new-dir in-process-dir completed-dir]]
       (fs/create-dirs dir))
     (let [in-process-batches (batch-dirs in-process-dir)
@@ -108,15 +161,6 @@
         (let [task-file (first in-process-files)]
           (set-header! task-file "dequeued_at" (timestamp))
           (print-task task-file))
-        (let [new-files (handoff-files new-dir)]
-          (if (empty? new-files)
-            (println "NO_TASK")
-            (let [source-file (first new-files)
-                  target-file (fs/path in-process-dir (fs/file-name source-file))]
-              (when (fs/exists? target-file)
-                (fail! 2 (str "AMBIGUOUS_TASK_STATE: target in-process file already exists: " target-file)))
-              (fs/move source-file target-file)
-              (set-header! target-file "dequeued_at" (timestamp))
-              (print-task target-file))))))))
+        (claim-next! source-dir in-process-dir)))))
 
 (-main)
