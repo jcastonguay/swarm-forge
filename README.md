@@ -204,6 +204,8 @@ Recipient agents run `ready_for_next.sh` when notified or after restart. It disp
 
 The durable handoff files and lifecycle headers replace the old logbook and resend queue. Runtime handoff state lives under `.swarmforge/handoffs/` in each worktree, with `outbox`, `sent`, `failed`, and `inbox` subdirectories. Agents should not hand-edit, merge, stage, or commit handoff runtime state. See [swarmforge/handoff-protocol.md](swarmforge/handoff-protocol.md) for the full protocol.
 
+Accepted work is leased, not permanently claimed. If an agent crashes mid-task, the handoff daemon reaps the stale claim: after `SWARMFORGE_LEASE_SECONDS` (default 3600) without completion or resume, the task moves back to the queue with an incremented `attempts` header, and after `SWARMFORGE_MAX_ATTEMPTS` requeues (default 3) it is dead-lettered to `inbox/dead_letter/` for inspection. Resuming work through `ready_for_next.sh` renews the lease.
+
 ## The `swarmforge.conf` File
 
 `swarmforge/swarmforge.conf` defines the swarm window-by-window. Each line has this form:

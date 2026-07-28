@@ -105,7 +105,9 @@
                "AMBIGUOUS_TASK_STATE: multiple tasks are already in process."
                (str/join "\n" (map #(str "- " %) in-process-files))))
       (if (= 1 (count in-process-files))
-        (print-task (first in-process-files))
+        (let [task-file (first in-process-files)]
+          (set-header! task-file "dequeued_at" (timestamp))
+          (print-task task-file))
         (let [new-files (handoff-files new-dir)]
           (if (empty? new-files)
             (println "NO_TASK")

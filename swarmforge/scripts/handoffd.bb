@@ -7,16 +7,33 @@
             [clojure.string :as str]))
 
 (def poll-ms 1000)
+(def reap-every-ticks 15)
 (def wake-message
   "You have new handoff mail. If idle, run ready_for_next.sh.")
 
+(defn env-long [name fallback]
+  (let [raw (System/getenv name)]
+    (or (when raw
+          (try
+            (Long/parseLong (str/trim raw))
+            (catch Exception _ nil)))
+        fallback)))
+
+(def lease-seconds (env-long "SWARMFORGE_LEASE_SECONDS" 3600))
+(def max-attempts (env-long "SWARMFORGE_MAX_ATTEMPTS" 3))
+
 (defn usage []
   (binding [*out* *err*]
-    (println "Usage: handoffd.bb <project-root>"))
+    (println "Usage: handoffd.bb [--reap-once] <project-root>"))
   (System/exit 1))
 
+(def reap-once? (= "--reap-once" (first *command-line-args*)))
+
 (def project-root
-  (or (first *command-line-args*) (usage)))
+  (or (last *command-line-args*) (usage)))
+
+(when (and reap-once? (< (count *command-line-args*) 2))
+  (usage))
 
 (def state-dir (fs/path project-root ".swarmforge"))
 (def daemon-dir (fs/path state-dir "daemon"))
@@ -68,7 +85,8 @@
 
 (defn render-message [headers body]
   (let [preferred ["id" "from" "to" "recipient" "priority" "type" "role" "commit"
-                   "message" "created_at" "enqueued_at" "dequeued_at" "completed_at"]
+                   "message" "created_at" "enqueued_at" "dequeued_at" "requeued_at"
+                   "attempts" "dead_lettered_at" "completed_at"]
         remaining (->> (keys headers)
                        (remove (set preferred))
                        sort)
@@ -146,6 +164,118 @@
                          (str/ends-with? (fs/file-name %) ".handoff")))
            (sort-by #(fs/file-name %))))))
 
+(defn update-headers! [path f]
+  (let [message (parse-message path)
+        headers (f (:headers message))
+        temp (fs/path (fs/parent path) (str (fs/file-name path) ".tmp"))]
+    (spit (str temp) (render-message headers (:body message)))
+    (fs/move temp path {:replace-existing true})))
+
+(defn stale? [dequeued-at]
+  (let [parsed (try
+                 (java.time.Instant/parse dequeued-at)
+                 (catch Exception _
+                   (log! "reap-skip unparseable dequeued_at" dequeued-at)
+                   nil))]
+    (boolean
+     (and parsed
+          (.isAfter (java.time.Instant/now)
+                    (.plusSeconds parsed lease-seconds))))))
+
+(defn attempts-of [headers]
+  (or (try
+        (Long/parseLong (str/trim (get headers "attempts" "0")))
+        (catch Exception _ nil))
+      0))
+
+(defn requeue! [path new-dir]
+  (update-headers! path
+                   (fn [headers]
+                     (-> headers
+                         (assoc "attempts" (str (inc (attempts-of headers))))
+                         (assoc "requeued_at" (now)))))
+  (move-with-collision path new-dir)
+  (log! "requeued" (str path)))
+
+(defn dead-letter! [path dl-dir]
+  (update-headers! path #(assoc % "dead_lettered_at" (now)))
+  (move-with-collision path dl-dir)
+  (log! "dead-lettered" (str path)))
+
+(defn reap-stale-file!
+  "Returns true when the file was requeued (caller may notify)."
+  [path new-dir dl-dir]
+  (let [headers (:headers (parse-message path))
+        dequeued-at (get headers "dequeued_at")]
+    (cond
+      (nil? dequeued-at) false
+      (not (stale? dequeued-at)) false
+      (>= (attempts-of headers) max-attempts) (do (dead-letter! path dl-dir) false)
+      :else (do (requeue! path new-dir) true))))
+
+(defn handoff-members [dir]
+  (->> (fs/list-dir dir)
+       (filter #(and (fs/regular-file? %)
+                     (str/ends-with? (fs/file-name %) ".handoff")))
+       (sort-by #(fs/file-name %))))
+
+(defn reap-batch!
+  "Returns true when any member was requeued."
+  [batch-dir new-dir dl-dir]
+  (let [members (handoff-members batch-dir)
+        member-headers (map #(:headers (parse-message %)) members)
+        dequeued-ats (map #(get % "dequeued_at") member-headers)]
+    (cond
+      (empty? members)
+      (do (log! "reap-skip empty batch" (str batch-dir)) false)
+
+      (some nil? dequeued-ats)
+      false
+
+      (not (stale? (last (sort dequeued-ats))))
+      false
+
+      :else
+      (let [requeued (doall
+                      (for [[member headers] (map vector members member-headers)]
+                        (if (>= (attempts-of headers) max-attempts)
+                          (do (dead-letter! member dl-dir) false)
+                          (do (requeue! member new-dir) true))))]
+        (fs/delete batch-dir)
+        (boolean (some true? requeued))))))
+
+(defn reap-role! [role-info]
+  (let [inbox (fs/path (:worktree-path role-info) ".swarmforge" "handoffs" "inbox")
+        in-process (fs/path inbox "in_process")
+        new-dir (fs/path inbox "new")
+        dl-dir (fs/path inbox "dead_letter")]
+    (when (fs/exists? in-process)
+      (let [entries (sort-by #(fs/file-name %) (fs/list-dir in-process))
+            results (doall
+                     (for [entry entries]
+                       (cond
+                         (and (fs/regular-file? entry)
+                              (str/ends-with? (fs/file-name entry) ".handoff"))
+                         (reap-stale-file! entry new-dir dl-dir)
+
+                         (and (fs/directory? entry)
+                              (str/starts-with? (fs/file-name entry) "batch_"))
+                         (reap-batch! entry new-dir dl-dir)
+
+                         :else false)))]
+        (when (some true? results)
+          (try
+            (notify! (:session role-info))
+            (catch Exception e
+              (log! "reap-notify-failed" (:role role-info) (.getMessage e)))))))))
+
+(defn reap-once! []
+  (doseq [[role role-info] (load-roles)]
+    (try
+      (reap-role! role-info)
+      (catch Exception e
+        (log! "reap-error" role (.getMessage e))))))
+
 (defn should-stop? []
   (or @stopping-flag (fs/exists? stop-file)))
 
@@ -185,11 +315,17 @@
   (.addShutdownHook (Runtime/getRuntime) (Thread. shutdown!))
   (log! "started")
   (try
-    (while (not (should-stop?))
-      (poll-once!)
-      (sleep-poll! poll-ms))
+    (loop [tick 1]
+      (when (not (should-stop?))
+        (poll-once!)
+        (when (zero? (mod tick reap-every-ticks))
+          (reap-once!))
+        (sleep-poll! poll-ms)
+        (recur (inc tick))))
     (finally
       (fs/delete-if-exists pid-file)
       (log! "stopped"))))
 
-(-main)
+(if reap-once?
+  (reap-once!)
+  (-main))

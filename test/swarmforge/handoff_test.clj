@@ -59,7 +59,8 @@
                 ".swarmforge/handoffs/failed"
                 ".swarmforge/handoffs/inbox/new"
                 ".swarmforge/handoffs/inbox/in_process"
-                ".swarmforge/handoffs/inbox/completed"]]
+                ".swarmforge/handoffs/inbox/completed"
+                ".swarmforge/handoffs/inbox/dead_letter"]]
      (fs/create-dirs (fs/path root dir)))
    (write-file
     (fs/path root ".swarmforge/roles.tsv")
@@ -70,7 +71,7 @@
 
 (defn handoff
   [{:keys [id from to recipient priority type task commit body
-           enqueued-at dequeued-at completed-at]}]
+           enqueued-at dequeued-at completed-at attempts]}]
   (str "id: " id "\n"
        "from: " from "\n"
        "to: " to "\n"
@@ -81,6 +82,7 @@
        (when commit (str "commit: " commit "\n"))
        (when enqueued-at (str "enqueued_at: " enqueued-at "\n"))
        (when dequeued-at (str "dequeued_at: " dequeued-at "\n"))
+       (when attempts (str "attempts: " attempts "\n"))
        (when completed-at (str "completed_at: " completed-at "\n"))
        "\n"
        (or body (str "payload for " id)) "\n"))
@@ -257,6 +259,137 @@
         (Thread/sleep 300)
         (is (not (fs/exists? pid-file)))
         (is (not= 0 (:exit (run {:dir root :ok? false} "kill" "-0" pid))))))))
+
+(defn iso-now
+  ([] (iso-now 0))
+  ([seconds-ago]
+   (.format java.time.format.DateTimeFormatter/ISO_INSTANT
+            (.minusSeconds (java.time.Instant/now) seconds-ago))))
+
+(defn reap!
+  ([root] (reap! root nil))
+  ([root env]
+   (run {:dir root :env env} "bb" (script "handoffd.bb") "--reap-once" (str root))))
+
+(def stale-instant "2020-01-01T00:00:00Z")
+
+(deftest reaper-requeues-stale-in-process-task
+  (let [root (tmp-dir)
+        filename "50_20260615T000001Z_000001_from_sender_to_receiver.handoff"]
+    (init-repo! root)
+    (setup-project! root {"receiver" "task"})
+    (put-handoff! root "in_process" filename
+                  {:id "20260615T000001Z_000001_from_sender"
+                   :from "sender" :to "receiver" :recipient "receiver"
+                   :priority "50" :type "git_handoff" :task "task-stale"
+                   :commit "0123456789" :dequeued-at stale-instant})
+    (reap! root)
+    (let [requeued (handoff-path root "new" filename)]
+      (is (fs/exists? requeued))
+      (is (not (fs/exists? (handoff-path root "in_process" filename))))
+      (is (= "1" (header requeued "attempts")))
+      (is (some? (header requeued "requeued_at"))))))
+
+(deftest reaper-leaves-fresh-in-process-task-alone
+  (let [root (tmp-dir)
+        filename "50_20260615T000001Z_000001_from_sender_to_receiver.handoff"]
+    (init-repo! root)
+    (setup-project! root {"receiver" "task"})
+    (put-handoff! root "in_process" filename
+                  {:id "20260615T000001Z_000001_from_sender"
+                   :from "sender" :to "receiver" :recipient "receiver"
+                   :priority "50" :type "git_handoff" :task "task-fresh"
+                   :commit "0123456789" :dequeued-at (iso-now)})
+    (reap! root)
+    (let [in-process (handoff-path root "in_process" filename)]
+      (is (fs/exists? in-process))
+      (is (nil? (header in-process "attempts"))))))
+
+(deftest reaper-skips-task-missing-dequeued-at
+  (let [root (tmp-dir)
+        filename "50_20260615T000001Z_000001_from_sender_to_receiver.handoff"]
+    (init-repo! root)
+    (setup-project! root {"receiver" "task"})
+    (put-handoff! root "in_process" filename
+                  {:id "20260615T000001Z_000001_from_sender"
+                   :from "sender" :to "receiver" :recipient "receiver"
+                   :priority "50" :type "git_handoff" :task "task-claiming"
+                   :commit "0123456789"})
+    (reap! root)
+    (is (fs/exists? (handoff-path root "in_process" filename)))))
+
+(deftest reaper-dead-letters-task-at-max-attempts
+  (let [root (tmp-dir)
+        filename "50_20260615T000001Z_000001_from_sender_to_receiver.handoff"]
+    (init-repo! root)
+    (setup-project! root {"receiver" "task"})
+    (put-handoff! root "in_process" filename
+                  {:id "20260615T000001Z_000001_from_sender"
+                   :from "sender" :to "receiver" :recipient "receiver"
+                   :priority "50" :type "git_handoff" :task "task-doomed"
+                   :commit "0123456789" :dequeued-at stale-instant
+                   :attempts "3"})
+    (reap! root)
+    (let [dead (handoff-path root "dead_letter" filename)]
+      (is (fs/exists? dead))
+      (is (not (fs/exists? (handoff-path root "new" filename))))
+      (is (not (fs/exists? (handoff-path root "in_process" filename))))
+      (is (some? (header dead "dead_lettered_at"))))))
+
+(deftest reaper-requeues-stale-batch-members
+  (let [root (tmp-dir)
+        batch (fs/path root ".swarmforge/handoffs/inbox/in_process/batch_20260615T000001Z_000001")
+        file-a "10_20260615T000001Z_000001_from_sender_to_receiver.handoff"
+        file-b "10_20260615T000002Z_000002_from_sender_to_receiver.handoff"]
+    (init-repo! root)
+    (setup-project! root {"receiver" "batch"})
+    (fs/create-dirs batch)
+    (write-file (fs/path batch file-a)
+                (handoff {:id "20260615T000001Z_000001_from_sender"
+                          :from "sender" :to "receiver" :recipient "receiver"
+                          :priority "10" :type "git_handoff" :task "task-a"
+                          :commit "0123456789" :dequeued-at stale-instant}))
+    (write-file (fs/path batch file-b)
+                (handoff {:id "20260615T000002Z_000002_from_sender"
+                          :from "sender" :to "receiver" :recipient "receiver"
+                          :priority "10" :type "git_handoff" :task "task-b"
+                          :commit "0123456789" :dequeued-at stale-instant}))
+    (reap! root)
+    (is (not (fs/exists? batch)))
+    (doseq [filename [file-a file-b]]
+      (let [requeued (handoff-path root "new" filename)]
+        (is (fs/exists? requeued))
+        (is (= "1" (header requeued "attempts")))))))
+
+(deftest resume-refreshes-lease-on-in-process-task
+  (let [root (tmp-dir)
+        filename "50_20260615T000001Z_000001_from_sender_to_receiver.handoff"]
+    (init-repo! root)
+    (setup-project! root {"receiver" "task"})
+    (put-handoff! root "in_process" filename
+                  {:id "20260615T000001Z_000001_from_sender"
+                   :from "sender" :to "receiver" :recipient "receiver"
+                   :priority "50" :type "git_handoff" :task "task-resume"
+                   :commit "0123456789" :dequeued-at stale-instant})
+    (run {:dir root :env {"SWARMFORGE_ROLE" "receiver"}}
+         (script "ready_for_next.sh"))
+    (let [refreshed (header (handoff-path root "in_process" filename) "dequeued_at")]
+      (is (some? refreshed))
+      (is (pos? (compare refreshed stale-instant))))))
+
+(deftest reaper-honors-lease-seconds-env-override
+  (let [root (tmp-dir)
+        filename "50_20260615T000001Z_000001_from_sender_to_receiver.handoff"]
+    (init-repo! root)
+    (setup-project! root {"receiver" "task"})
+    (put-handoff! root "in_process" filename
+                  {:id "20260615T000001Z_000001_from_sender"
+                   :from "sender" :to "receiver" :recipient "receiver"
+                   :priority "50" :type "git_handoff" :task "task-short-lease"
+                   :commit "0123456789" :dequeued-at (iso-now 10)})
+    (reap! root {"SWARMFORGE_LEASE_SECONDS" "1"})
+    (is (fs/exists? (handoff-path root "new" filename)))
+    (is (not (fs/exists? (handoff-path root "in_process" filename))))))
 
 (deftest helpers-refuse-wrong-current-work-shape
   (let [root (tmp-dir)

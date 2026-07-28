@@ -237,7 +237,7 @@
 
 (defn prepare-handoff-dirs! [ctx]
   (doseq [row (:roles ctx)
-          dir ["outbox/tmp" "sent" "failed" "inbox/new" "inbox/in_process" "inbox/completed"]]
+          dir ["outbox/tmp" "sent" "failed" "inbox/new" "inbox/in_process" "inbox/completed" "inbox/dead_letter"]]
     (fs/create-dirs (fs/path (:worktree-path row) ".swarmforge" "handoffs" dir))))
 
 (defn sync-worktree-scripts! [ctx]

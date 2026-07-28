@@ -127,7 +127,10 @@
                "AMBIGUOUS_TASK_STATE: multiple batches are already in process."
                (str/join "\n" (map #(str "- " %) in-process-batches))))
       (if (= 1 (count in-process-batches))
-        (print-batch (first in-process-batches))
+        (let [batch-dir (first in-process-batches)]
+          (doseq [file (handoff-files batch-dir)]
+            (set-header! file "dequeued_at" (timestamp)))
+          (print-batch batch-dir))
         (let [new-files (handoff-files new-dir)]
           (if (empty? new-files)
             (println "NO_TASK")

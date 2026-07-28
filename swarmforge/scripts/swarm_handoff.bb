@@ -18,7 +18,7 @@
        "priority: NN\n"
        "message: <one line, max 80 chars>"))
 
-(def reserved-fields #{"id" "from" "role" "recipient" "created_at" "enqueued_at" "dequeued_at" "completed_at"})
+(def reserved-fields #{"id" "from" "role" "recipient" "created_at" "enqueued_at" "dequeued_at" "completed_at" "attempts" "requeued_at" "dead_lettered_at"})
 (def allowed-fields #{"type" "to" "priority" "task" "commit" "message"})
 (def allowed-types #{"git_handoff" "note"})
 

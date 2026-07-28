@@ -35,11 +35,12 @@ Each agent worktree owns this structure:
     new/
     in_process/
     completed/
+    dead_letter/
 ```
 
 The daemon consumes `outbox/`. Agents consume `inbox/new/` through helper
-scripts. The `sent`, `failed`, `in_process`, and `completed` directories provide
-the audit trail and restart state.
+scripts. The `sent`, `failed`, `in_process`, `completed`, and `dead_letter`
+directories provide the audit trail and restart state.
 
 ## Role Receive Mode
 
@@ -265,6 +266,9 @@ created_at
 enqueued_at
 dequeued_at
 completed_at
+attempts
+requeued_at
+dead_lettered_at
 ```
 
 Validation errors should be explicit enough for an agent to repair the draft.
@@ -509,6 +513,9 @@ type
 created_at
 enqueued_at
 dequeued_at
+requeued_at
+attempts
+dead_lettered_at
 completed_at
 ```
 
@@ -517,10 +524,53 @@ Lifecycle ownership:
 - `swarm_handoff.sh` writes `id`, `from`, `to`, `priority`, `type`, and
   `created_at`.
 - `handoffd` writes `recipient` and `enqueued_at` into each recipient copy.
+- `handoffd` writes `attempts`, `requeued_at`, and `dead_lettered_at` when
+  reaping stale claims.
 - `ready_for_next_task.sh` writes `dequeued_at`.
 - `ready_for_next_batch.sh` writes `dequeued_at`.
 - `done_with_current_task.sh` writes `completed_at`.
 - `done_with_current_batch.sh` writes `completed_at`.
+
+## Leases and Reaping
+
+Accepting a task is a lease, not a permanent claim. The `dequeued_at` header
+is the lease timestamp. If an agent crashes or hangs, its claimed work would
+otherwise sit in `inbox/in_process/` forever, so the handoff daemon
+periodically reaps stale claims.
+
+Configuration (read by `handoffd` at startup; changing these requires a
+daemon restart):
+
+- `SWARMFORGE_LEASE_SECONDS` — lease duration; default `3600`.
+- `SWARMFORGE_MAX_ATTEMPTS` — requeue limit before dead-lettering; default `3`.
+
+Reaping rules:
+
+- A claim is stale when its `dequeued_at` is older than the lease duration.
+- A file in `in_process/` with no `dequeued_at` header is treated as
+  just-claimed and is never reaped (the claim helper writes `dequeued_at`
+  immediately after the move).
+- A stale claim with fewer than `SWARMFORGE_MAX_ATTEMPTS` prior requeues gets
+  its `attempts` header incremented, a fresh `requeued_at`, and moves back to
+  `inbox/new/` under its original filename, restoring its queue position.
+- A stale claim at or beyond the attempt limit gets a `dead_lettered_at`
+  header and moves to `inbox/dead_letter/` for operator inspection.
+- Batch directories are reaped member-wise: a batch is stale only when its
+  newest member `dequeued_at` is stale, and it is skipped entirely if any
+  member lacks `dequeued_at`. Each member is requeued or dead-lettered
+  individually, and the emptied batch directory is removed.
+- After requeuing, the daemon sends one generic wake-up to the affected role.
+- `bb handoffd.bb --reap-once <project-root>` runs a single reap pass without
+  starting the daemon (used by tests and manual repair).
+
+Resuming work renews the lease: when `ready_for_next.sh` returns an existing
+in-process task or batch, it refreshes `dequeued_at` on that work.
+
+An `attempts` or `requeued_at` header on a file in `inbox/new/` is a normal
+audit trail from a previous reap, not an error. There is a tiny race window
+where an agent resuming work at the exact reap instant can conflict with the
+reaper; the duplicate claim is caught by the existing `AMBIGUOUS_TASK_STATE`
+guard on the next accept.
 
 ## Daemon Shutdown
 
