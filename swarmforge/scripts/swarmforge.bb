@@ -288,10 +288,23 @@
           (if (fs/directory? entry)
             (fs/copy-tree entry target {:replace-existing true})
             (fs/copy entry target {:replace-existing true}))))
-      (fs/create-dirs (fs/path role-state-dir "notify"))
-      (fs/copy (:sessions-file ctx) (fs/path role-state-dir "sessions.tsv") {:replace-existing true})
-      (fs/copy (:roles-file ctx) (fs/path role-state-dir "roles.tsv") {:replace-existing true})
-      )))
+        (fs/create-dirs (fs/path role-state-dir "notify"))
+       (fs/copy (:sessions-file ctx) (fs/path role-state-dir "sessions.tsv") {:replace-existing true})
+       (fs/copy (:roles-file ctx) (fs/path role-state-dir "roles.tsv") {:replace-existing true}))))
+
+(defn sync-worktree-articles! [ctx]
+  (doseq [row (:roles ctx)
+          :let [worktree-path (:worktree-path row)]
+          :when (not= (str worktree-path) (str (:working-dir ctx)))]
+    (let [shared-articles (fs/path (:swarm-forge-dir ctx) "constitution" "articles")
+          role-articles (fs/path worktree-path "swarmforge" "constitution" "articles")]
+      (when (fs/directory? shared-articles)
+        (fs/create-dirs role-articles)
+        (doseq [entry (fs/list-dir shared-articles)]
+          (when (not (fs/directory? entry))
+            (let [target (fs/path role-articles (fs/file-name entry))]
+              (when-not (fs/exists? target)
+                (fs/copy entry target)))))))))
 
 (defn check-dependency! [command]
   (when-not (command-exists? command)
@@ -531,6 +544,7 @@
         (doseq [row (:roles ctx)]
           (create-role-session! ctx (:session row) (:display-name row)))
         (sync-worktree-scripts! ctx)
+        (sync-worktree-articles! ctx)
         (start-handoff-daemon! ctx)
         (println (str green "Starting agents..." reset))
         (let [delay-ms (env-long "SWARMFORGE_AGENT_START_DELAY_MS" 1500)]
@@ -549,6 +563,12 @@
         (println (str green "Tip: Reattach manually with 'zellij attach <session-name>' if needed." reset))
         (println)
         (open-terminal-surfaces! ctx)))))
+
+(defn test-sync-articles! [root]
+  (let [ctx (prepare-ctx (context root))]
+    (prepare-workspace! ctx)
+    (prepare-worktrees! ctx)
+    (sync-worktree-articles! ctx)))
 
 (defn test-terminal-bridge! [root backend]
   (let [local-script-dir (fs/path root "swarmforge" "scripts")
@@ -578,6 +598,7 @@
 (defn -main [& args]
   (case (first args)
     "--test-parse" (test-parse! (or (second args) (System/getProperty "user.dir")))
+    "--test-sync-articles" (test-sync-articles! (or (second args) (System/getProperty "user.dir")))
     "--test-terminal-bridge" (test-terminal-bridge! (or (second args) (System/getProperty "user.dir")) (nth args 2))
     "--test-launch-command" (apply test-launch-command!
                                      (or (second args) (System/getProperty "user.dir"))

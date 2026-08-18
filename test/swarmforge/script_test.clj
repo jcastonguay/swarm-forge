@@ -112,6 +112,33 @@
       (finally
         (fs/delete-tree root)))))
 
+(deftest swarmforge-launcher-syncs-shared-articles-into-worktrees
+  (let [root (tmp-dir)]
+    (try
+      (init-repo! root)
+      (write-file (fs/path root "swarmforge/constitution.prompt")
+                  "Read articles.\n")
+      (write-file (fs/path root "swarmforge/swarmforge.conf")
+                  (str "window coder codex master\n"
+                       "window cleaner codex cleaner task\n"))
+      (write-file (fs/path root "swarmforge/roles/coder.prompt") "coder\n")
+      (write-file (fs/path root "swarmforge/roles/cleaner.prompt") "cleaner\n")
+      (write-file (fs/path root "swarmforge/constitution/articles/engineering.prompt")
+                  "shared engineering rules\n")
+      (write-file (fs/path root "swarmforge/constitution/articles/project.prompt")
+                  "local project rules\n")
+      (run {:dir root} "git" "add" ".")
+      (run {:dir root} "git" "commit" "-q" "-m" "Add swarmforge config")
+      (let [result (run {:dir root} (script "swarmforge.bb") "--test-sync-articles" (str root))
+            cleaner-articles (fs/path root ".worktrees/cleaner/swarmforge/constitution/articles")]
+        (is (= 0 (:exit result)))
+        (is (str/includes? (slurp (str (fs/path cleaner-articles "engineering.prompt")))
+                           "shared engineering rules"))
+        (is (str/includes? (slurp (str (fs/path cleaner-articles "project.prompt")))
+                           "local project rules")))
+      (finally
+        (fs/delete-tree root)))))
+
 (deftest swarmforge-launcher-rejects-invalid-config
   (let [root (tmp-dir)]
     (try
